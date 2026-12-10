@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+server/data/
+.pio/
+build/
+*.wav
+.DS_Store
