@@ -1,280 +1,291 @@
-# noise-locator · 噪音源定位与四通道波形存证系统
+<div align="center">
 
-基于 **ESP32-S3-N16R8 + 2×INMP441 数字麦克风 + 2×压电震动传感器** 的噪音源方向定位与四通道同步波形存证系统。通过天花板/地板压电对与上下麦克风对的**到达时间差（TDOA）**以及 **GCC-PHAT 互相关**，判定噪音来源方向（**楼上 / 楼下 / 同层水平**），并留存可回放的波形与音频证据。
+# 🔊 noise-locator
 
-数据链路：`ESP32-S3 采集` → `串口/网络上报` → `FastAPI 服务` → `浏览器可视化（零依赖 Web UI）`。
+**用 50 块钱硬件 + 一台闲置安卓手机，把「到底是楼上还是楼下在吵」变成毫秒级四通道波形铁证**
 
----
+[![ESP32-S3](https://img.shields.io/badge/MCU-ESP32--S3--N16R8-E7352C?logo=espressif&logoColor=white)](#-硬件清单与安全接线)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![DSP](https://img.shields.io/badge/DSP-GCC--PHAT_%2B_TDOA-6B4FBB)](#-双引擎定位原理)
+[![Web UI](https://img.shields.io/badge/Web_UI-Zero_Dependency_Canvas-F59E0B)](#-四通道波形可视化)
+[![Tests](https://img.shields.io/badge/pytest-39_passed-10B981)](#-快速体验免硬件-30-秒跑通)
 
-## 目录
+[为什么做这个](#-为什么需要-noise-locator) •
+[双引擎原理](#-双引擎定位原理) •
+[架构与时序](#-系统架构与工作流) •
+[硬件与安全接线](#-硬件清单与安全接线) •
+[30 秒免硬件体验](#-快速体验免硬件-30-秒跑通) •
+[固件烧录与手机部署](#-固件烧录与手机部署) •
+[桌面校准](#-正式上墙前-10-秒校准)
 
-- [系统架构](#系统架构)
-- [硬件清单 BOM](#硬件清单-bom)
-- [安全引脚分配表](#安全引脚分配表)
-- [接线最佳实践](#接线最佳实践)
-- [固件烧录（PlatformIO）](#固件烧录platformio)
-- [服务端启动](#服务端启动)
-  - [方式一：Termux（安卓手机）](#方式一termux安卓手机)
-  - [方式二：桌面 PC / Linux](#方式二桌面-pc--linux)
-- [桌面端标定步骤](#桌面端标定步骤)
-- [模拟与快速上手](#模拟与快速上手)
-- [Web UI 说明](#web-ui-说明)
-- [REST API 一览](#rest-api-一览)
-- [项目结构](#项目结构)
-
----
-
-## 系统架构
-
-```
-                 ┌─────────────────────────────────────────────┐
-                 │  ESP32-S3-N16R8（采集 + 预处理）             │
-                 │   · 2×INMP441  I2S 立体声（上/下麦）          │
-                 │   · 2×压电震动   ADC 模拟（天花板/地板）      │
-                 └───────────────┬─────────────────────────────┘
-                                 │ 串口 / WiFi / 数据帧
-                                 ▼
-                 ┌─────────────────────────────────────────────┐
-                 │  FastAPI 服务（server/app.py）               │
-                 │   · 事件存储 / 波形切片 / 音频合成           │
-                 │   · 到达时间差 + GCC-PHAT 方向判定            │
-                 │   · 标定参数（增益 / 间距）                   │
-                 └───────────────┬─────────────────────────────┘
-                                 │ HTTP :8765
-                                 ▼
-                 ┌─────────────────────────────────────────────┐
-                 │  Web UI（server/static/index.html）          │
-                 │   · 事件时间线 / 判定横幅 / 四通道同步波形     │
-                 │   · 缩放、拖拽框选、悬停十字准线               │
-                 │   · 音频回放 / 通道标定面板                   │
-                 └─────────────────────────────────────────────┘
-```
+</div>
 
 ---
 
-## 硬件清单 BOM
+## 💡 为什么需要 noise-locator？
 
-| 序号 | 物料 | 数量 | 说明 |
-| --- | --- | --- | --- |
-| 1 | ESP32-S3-**N16R8** 开发板 | 1 | 16MB Flash + 8MB OPI PSRAM；建议 DevKitC-1 形态 |
-| 2 | INMP441 I2S 数字麦克风模块 | 2 | 上/下麦对，用于 GCC-PHAT 互相关定位 |
-| 3 | 压电震动传感器模块 | 2 | 常见蓝色小板（LM393 比较器 + 模拟输出 AO），或压电陶瓷片 + 前置放大 |
-| 4 | 杜邦线 / 排针 / 面包板 | 若干 | 打样与临时连线 |
-| 5 | 屏蔽线 / 双绞线 | 若干 | 麦克风与模拟信号走线抗干扰 |
-| 6 | 3.3V 电源 / USB | 1 | 传感器统一 3.3V 供电（**严禁 5V 直接供 INMP441**） |
-| 7 | 去耦电容（10µF + 100nF） | 各 2 | 电源与 ADC 参考去耦 |
+半夜天花板传来“咚咚咚”，物业说“没证据”，楼上说“不是我家”，楼下说“我也听见了”——在钢筋混凝土建筑里，**靠人耳和普通分贝仪根本分不清噪音来自楼上、楼下还是隔壁**。
 
-> 说明：压电模块若使用带比较器的「蓝色小板」，取其 **AO（模拟输出）** 接 ESP32 ADC；DO（数字输出）不用。
+| 痛点 | 人耳盲猜 / 普通分贝仪 / 手机录像 | 🔊 noise-locator 方案 |
+| :--- | :--- | :--- |
+| **结构传声分不清上下** | 混凝土剪力墙四处反射，楼下敲顶听着也像楼上踩地板 | **双压电片紧贴天花板 + 地板**（20 kHz 同步采样），直接对比**峰值能量差（dB）+ 首达波起跳先后** |
+| **空气声没有方向感** | 手机单麦只能录个响，证明不了声音从哪来 | **双 INMP441 共用同一 I2S 总线**（48 kHz 硬件零漂移同步），跑 **GCC-PHAT 互相关**算精确延迟 `Δt` 与仰角 |
+| **撞击太快漏抓开头** | 响了之后才手动开录，最关键的前 2 毫秒“首达波”早没了 | **ESP32-S3 8MB PSRAM 预触发环形缓存**：死死锁住**响声前 0.5s + 后 2.5s**完整四通道原始波形 |
+| **回声混在一起看不懂** | 普通波形图缩成一团，5ms 后全是房间混响 | **零依赖毫秒级同步缩放网页**：一键放大到 **`±5ms` 起跳瞬间**，肉眼一眼看清谁先动、谁峰值高 |
+| **24h 挂机成本高** | 买专业声学阵列动辄几千块 | **整套硬件 ~¥50** + 闲置安卓手机（**非 Root / Root 通用**，Termux 离线跑），主力机浏览器随时回放取证 |
 
 ---
 
-## 安全引脚分配表
+## 🎯 双引擎定位原理
 
-> ⚠️ **关键警告**：ESP32-S3-**N16R8** 的 **GPIO33 ~ GPIO37 被 8MB PSRAM 占用**，这些引脚不可作为普通 IO 使用，拉低/误接会导致**启动失败或运行崩溃**。下方引脚分配已完全避开。
+建筑噪音分两类，单一传感器极易误判，本系统采用**固体震动 + 空气声波双引擎交叉印证**：
 
-| 功能 | ESP32-S3 GPIO | 传感器引脚 | 说明 |
-| --- | --- | --- | --- |
-| I2S 位时钟（BCLK / SCK） | **GPIO14** | INMP441 `SCK`（两麦并联） | 高速数字信号，走线短 |
-| I2S 字选（WS / LRC） | **GPIO15** | INMP441 `WS`（两麦并联） | 左右声道分帧 |
-| I2S 数据（DIN / SD） | **GPIO16** | INMP441 `SD`（两麦并联） | 立体声，单数据线接收 |
-| 上方麦通道选择 | — | INMP441 #1 `L/R` → **GND** | 左声道 = 上方麦 |
-| 下方麦通道选择 | — | INMP441 #2 `L/R` → **3V3** | 右声道 = 下方麦 |
-| 天花板压电（模拟） | **GPIO4**（ADC1_CH3） | 压电模块 `AO` | ADC1，与 WiFi 无冲突 |
-| 地板压电（模拟） | **GPIO5**（ADC1_CH4） | 压电模块 `AO` | ADC1，与 WiFi 无冲突 |
-| 电源 3.3V | `3V3` | INMP441 `VDD`、压电模块 `VCC` | 统一 3.3V |
-| 地 | `GND` | INMP441 `GND`、压电模块 `GND` | 单点共地 |
+| 引擎 | 传感器布置 | 采样率 | 物理依据 | 怎么判别楼上 / 楼下 |
+| :--- | :--- | :--- | :--- | :--- |
+| **🧱 结构震动引擎** | 压电片 #1 贴**天花板**<br>压电片 #2 贴**地板** | `20 kHz × 2`<br>(0.05 ms/点) | 混凝土声速 ~3500 m/s，跨层经承重墙衰减 **10~20 dB** | 天花板峰值远高于地板且先起跳 (`Δt > 0`) → **楼上**；反之 → **楼下** |
+| **🎙️ 空气声学引擎** | INMP441 #1 挂**上方**<br>INMP441 #2 挂**下方**<br>竖直间距 **80 cm** | `48 kHz × 2`<br>(0.02 ms/点) | 空气声速 343 m/s，80 cm 最大延迟 **2.33 ms（~112 采样点）** | GCC-PHAT 峰值延迟 `Δt > 0` → **楼上**；`Δt < 0` → **楼下**；`Δt ≈ 0` → **同层隔壁** |
 
-### 需要额外避开的引脚
-
-- **GPIO33 ~ GPIO37**：N16R8 PSRAM 占用，**严禁使用**。
-- **GPIO0**：BOOT 按键，低电平进入下载模式。
-- **GPIO3**：JTAG 源选择（strapping），上电状态影响启动。
-- **GPIO45 / GPIO46**：VDD_SPI 电压选择与 ROM 日志（strapping）。
-
-### 为何压电走 ADC1？
-
-ESP32-S3 的 **ADC2 与 WiFi 射频共用**，WiFi 开启时 ADC2 读数会不可靠。压电模拟采样请固定使用 **ADC1（GPIO1 ~ GPIO10）**。本方案选择 GPIO4 / GPIO5，二者非 strapping、非 PSRAM，安全且稳定。
+> [!TIP]
+> **看波形的黄金法则**：只盯起跳最前面 **2 ~ 5 毫秒**的“首达波”！5 毫秒之后墙壁/顶底的混响反射全部叠在一起，而最开头那几毫秒一定是直达波——**谁先起跳、谁振幅大，真相就在这 5 毫秒里。**
 
 ---
 
-## 接线最佳实践
+## 🧭 系统架构与工作流
 
-1. **麦克风 80cm 垂直间距**：两个 INMP441 沿垂直方向布置，间距约 **80cm**（`mic_spacing_mm=800`），顶部为「上方麦」，底部为「下方麦」。间距越精确，GCC-PHAT 时间差换算越准。
-2. **I2S 高速信号**：`SCK / WS / SD` 三条 I2S 线尽量**短（建议 <15cm）**并等长走线；可用屏蔽线；避免与压电模拟线、电源线平行长距离捆扎。
-3. **压电「蓝色小板」到 ESP32 侧 1.5m 双绞线**：压电模块的模拟输出（AO）与 GND **绞合成双绞线**（约 **1.5m**），再接入 GPIO4/GPIO5 与 GND。双绞可显著抑制工频 50Hz 与空间电磁干扰。
-4. **共地**：所有传感器与 ESP32 单点共地，避免接地环路引入噪声。
-5. **去耦**：3.3V 电源就近放置 `10µF + 100nF` 电容；压电 ADC 输入端可加 `100nF` 到地滤除高频毛刺。
+### 总体数据流
 
----
+```mermaid
+flowchart LR
+    subgraph SENSORS["📡 墙面四通道传感器阵列"]
+        P1["🔴 天花板压电 (AO)"]
+        M1["🟠 上方 INMP441 (L)"]
+        M2["🟢 下方 INMP441 (R)"]
+        P2["🔵 地板压电 (AO)"]
+    end
 
-## 固件烧录（PlatformIO）
+    subgraph MCU["⚡ ESP32-S3-N16R8 (放墙中段)"]
+        CAP["Core 1 · 确定性采集<br/>I2S 48kHz + ADC1 20kHz"]
+        RING["8MB PSRAM 预触发环缓<br/>锁定 前0.5s + 后2.5s"]
+        LED["🌈 板载 RGB 指示灯<br/>红=楼上 · 蓝=楼下 · 绿=待机"]
+        NET["Core 0 · Wi-Fi 上报<br/>NL01 二进制帧 POST"]
+    end
 
-固件源码位于 `firmware/`。推荐使用 [PlatformIO](https://platformio.org/)（VS Code 插件或命令行 `pio`）。
+    subgraph PHONE["📱 闲置安卓手机 (Termux) / PC"]
+        API["FastAPI 服务端 (:8765)<br/>SQLite + WAV + 原始波形归档"]
+        DSP["DSP 双引擎定位<br/>压电峰值比 + GCC-PHAT"]
+        UI["📊 零依赖四通道波形网页<br/>±5ms 缩放 · 十字光标 · 音频回放"]
+    end
 
-`platformio.ini` 参考（N16R8 需开启 OPI PSRAM）：
-
-```ini
-[env:esp32-s3-devkitc-1]
-platform = espressif32
-board = esp32-s3-devkitc-1
-framework = arduino
-monitor_speed = 115200
-upload_speed = 921600
-
-; N16R8 = 16MB Flash + 8MB OPI PSRAM，按所用 Arduino 内核开启
-board_build.flash_size = 16MB
-board_build.psram_type = opi
-board_build.arduino.memory_type = qio_opi
+    P1 --> CAP
+    P2 --> CAP
+    M1 --> CAP
+    M2 --> CAP
+    CAP --> RING --> NET
+    CAP --> LED
+    NET -->|"HTTP POST /api/events/ingest"| API
+    API --> DSP --> UI
 ```
 
-烧录命令：
+### 预触发抓拍时序（为什么绝不漏抓首达波）
+
+```mermaid
+sequenceDiagram
+    participant Env as 💥 邻居敲击/脚步
+    participant S3 as ⚡ ESP32-S3 (8MB PSRAM)
+    participant Srv as 🧠 手机 Termux / FastAPI
+    participant Web as 📊 主力机浏览器
+
+    Note over S3: 平时静默滚动写入 PSRAM 环形缓存（零网络流量）
+    Env->>S3: 突然响起“咚”一声（超过动态底噪阈值）
+    S3->>S3: 立即锁定前 500ms + 继续录后 2500ms（4通道零丢失）
+    S3->>Srv: POST /api/events/ingest (48字节 NL01 头 + 原始 PCM)
+    Srv->>Srv: 去直流 + 压电 dB/首达波 + 双麦 GCC-PHAT + 存 stereo WAV
+    Web->>Srv: 打开局域网网页，点「起跳瞬间 ±5ms」
+    Srv-->>Web: 返回四通道对齐波形 + 判定结论 + 原始录音
+```
+
+---
+
+## ✨ 核心特性
+
+- 🧠 **8MB PSRAM 预触发抓拍**：充分利用 ESP32-S3-N16R8 大内存，永远留住撞击发生前的 500ms 静音基准与最关键的毫秒级起跳沿。
+- 🎚️ **硬件级同步双麦**：两颗 INMP441 共用 `SCK/WS/SD`，靠 `L/R` 区分左右声道，彻底消除多设备时钟漂移。
+- 🌈 **板载 RGB 实时方向灯**：ESP32-S3 自带 WS2812（`GPIO48`），听见响声瞄一眼灯色即知触发侧（红=天花板/上方，蓝=地板/下方，黄=上传中，绿=正常待机）。
+- 📈 **零依赖离线四通道波形器**：纯 HTML5 Canvas 实现，无任何外部 CDN，手机/电脑局域网秒开；支持 `全局视图 / ±50ms / ±5ms` 一键缩放、鼠标/手指拖拽框选、悬停十字光标同步读出四通道精确数值。
+- 🧪 **免硬件物理级模拟器**：内置 4 种真实物理场景生成器（含混凝土 3500m/s 延迟、空气 343m/s 延迟、跨层衰减、房间混响与底噪），硬件在途时就能完整体验与调参。
+- 📱 **Root / 非 Root 手机通吃**：走 Wi-Fi 通信，普通旧安卓机装 Termux 即可运行；若有 Root 手机可配合 ACC 锁电 60% 实现长期安全挂机。
+
+---
+
+## 🔩 硬件清单与安全接线
+
+### 硬件 BOM（总成本约 ¥50）
+
+| 物料 | 数量 | 关键说明 |
+| :--- | :---: | :--- |
+| **ESP32-S3-N16R8 开发板** | 1 | 16MB Flash + 8MB OPI PSRAM（建议已焊排针版） |
+| **INMP441 I2S 数字麦克风** | 2 | 若买到无焊排针版需自备电烙铁焊接 |
+| **压电震动敲击传感器模块** | 2 | 陶瓷压电片 + 蓝色放大/比较小板，取 **`AO` 模拟口** |
+| **400 孔面包板 + 公对母/母对母杜邦线** | 1 套 | 方便两颗 INMP441 并联共用 `SCK/WS/SD/3V3/GND` |
+| **延长线（1.5m × 2）** | 2 根 | 剪家里**废旧网线**（双绞线抗干扰最强）或买 3P 1.5m 杜邦延长线 |
+| **蓝丁胶 (Blu-Tack) / 纳米无痕胶** | 若干 | 将压电片紧紧压贴在硬水泥顶 / 瓷砖地板上 |
+
+### ESP32-S3-N16R8 专属安全引脚表
+
+> [!CAUTION]
+> 1. **严禁使用 `GPIO33 ~ GPIO37`**：N16R8 的 8MB 八线 PSRAM 内部占用这 5 个引脚，误接会直接崩溃重启！
+> 2. **INMP441 严禁接 5V**：所有传感器统一接 **`3V3`**，否则必烧麦且可能损坏 ADC 口。
+> 3. **压电必须走 ADC1（GPIO1~10）**：ESP32-S3 的 ADC2 与 Wi-Fi 冲突，本固件固定使用 `GPIO4` / `GPIO5`。
+
+| 传感器 | 模块引脚 | 接 ESP32-S3 引脚 | 备注（与 `firmware/include/config.h` 完全一致） |
+| :--- | :--- | :--- | :--- |
+| **天花板压电模块** | `VCC` / `GND` / `AO` | `3V3` / `GND` / **`GPIO4`** | `ADC1_CH3` |
+| **地板压电模块** | `VCC` / `GND` / `AO` | `3V3` / `GND` / **`GPIO5`** | `ADC1_CH4` |
+| **上方 INMP441（左声道）** | `VDD` / `GND` / `L/R` | `3V3` / `GND` / **`GND`** | `L/R` 接地 = Left（上方麦） |
+| **下方 INMP441（右声道）** | `VDD` / `GND` / `L/R` | `3V3` / `GND` / **`3V3`** | `L/R` 接 3.3V = Right（下方麦） |
+| **两颗 INMP441 共用总线** | `SCK` / `WS` / `SD` | **`GPIO15`** / **`GPIO16`** / **`GPIO17`** | 面包板一分二并联，线长各 ≤ 40cm |
+| **板载状态 RGB 灯** | — | **`GPIO48`** | 开发板内置 WS2812，无需外接 |
+
+### 墙面布线黄金避坑（省下几小时排查 50Hz 杂波）
+
+```text
+  [天花板硬水泥面] ── 紧贴 ── [黑色压电片] ═短线═ [蓝色小板] ════ 1.5m 双绞线(网线) ════╗
+                                                                                     ║
+  [墙中上部 +40cm] ────────── [INMP441 上麦 (L/R→GND)] ──── 40cm 杜邦线 ────┐         ║
+                                                                           ▼         ▼
+  [墙面中段 1.4m]                                                    ┌───────────────────┐
+                                                                     │  ESP32-S3-N16R8   │
+                                                                     └───────────────────┘
+  [墙中下部 -40cm] ────────── [INMP441 下麦 (L/R→3V3)] ──── 40cm 杜邦线 ────┘         ▲
+                                                                                     ║
+  [硬瓷砖地板面]   ── 紧贴 ── [黑色压电片] ═短线═ [蓝色小板] ════ 1.5m 双绞线(网线) ════╝
+```
+
+> [!WARNING]
+> **延长线一定要接在 `[蓝色小板] ↔ [ESP32]` 这一段！**
+> 千万不要剪断延长 `[黑色压电片] ↔ [蓝色小板]` 那两根细线——压电片原始信号阻抗极高，拉长 1.5 米会变成一根收音机天线，波形里全是 50Hz 电网正弦波！
+
+---
+
+## 🚀 快速体验（免硬件 30 秒跑通）
+
+快递还没到？现在就能在电脑或手机上直接启动服务，用物理模拟器体验四通道毫秒级波形定位：
 
 ```bash
-pio run                 # 编译
-pio run -t upload       # 上传（必要时按住 BOOT 进入下载模式）
-pio device monitor      # 打开串口监视器
-```
-
----
-
-## 服务端启动
-
-### 方式一：Termux（安卓手机）
-
-在手机安装 [Termux](https://termux.dev/)（推荐 F-Droid 版本），可选安装 `Termux:API` 插件用于 wake-lock 与 Wi-Fi 信息查询。
-
-```bash
-pkg install git -y
-git clone <你的仓库地址> && cd noise-locator
-chmod +x scripts/termux_setup.sh
-
-# 安装依赖并启动服务（监听 0.0.0.0:8765）
-./scripts/termux_setup.sh
-
-# 之后仅启动服务
-./scripts/termux_setup.sh --serve
-```
-
-脚本会自动：安装 `python / numpy / scipy / fastapi / uvicorn`，申请 `termux-wake-lock` 防止锁屏休眠，并打印局域网 IP（形如 `http://192.168.x.x:8765`），用同一局域网内的电脑浏览器即可访问。
-
-> 🔋 **Root 手机可选的 ACC 60% 充电限制**：长时间挂机满电会加速电池老化。Root 手机可执行：
-> ```bash
-> pkg install root-repo -y
-> pkg install termux-charging-limit -y
-> termux-charging-limit 60   # 充电到 60% 后停止
-> ```
-> 非 Root 手机无法直接控制充电，建议使用带充电保护的智能插座。
-
-### 方式二：桌面 PC / Linux
-
-```bash
+git clone git@github.com:qianxunslimg/noise-locator.git
 cd noise-locator
-python -m venv .venv && source .venv/bin/activate
-pip install fastapi uvicorn numpy scipy
+pip install -r server/requirements.txt
 
-cd server
-uvicorn app:app --host 0.0.0.0 --port 8765
+# 1. 跑一遍 39 项单元测试（协议 / GCC-PHAT 亚采样点精度 / 四场景分类 / API）
+pytest -v
+
+# 2. 启动服务端
+uvicorn server.app:app --host 0.0.0.0 --port 8765
 ```
 
-浏览器打开 `http://127.0.0.1:8765` 即可进入 Web UI。
+打开浏览器访问 **`http://127.0.0.1:8765`**，依次点击顶部按钮：
+- `模拟楼上敲击` / `模拟楼下敲击` / `模拟楼上空气声` / `模拟隔壁噪音`
+- 点击波形工具栏的 **`起跳瞬间 ±5ms`**，即可直观看到四通道谁先起跳、峰值差多少 dB，并播放立体声录音！
 
 ---
 
-## 桌面端标定步骤
+## 🔧 固件烧录与手机部署
 
-标定用于校准各通道增益，并写入麦克风/压电的物理间距，直接影响 TDOA 与方向判定精度。
+### 1. 烧录 ESP32-S3-N16R8 固件（PlatformIO）
 
-1. 启动服务并打开 Web UI，点击右上角 **「标定」** 按钮。
-2. **静音底噪**：保持环境安静，观察四通道波形底噪与峰值。
-3. **压电增益**：分别轻敲天花板、地板，观察「天花板压电峰值」「地板压电峰值」两卡片。调节 `piezo_ceiling_gain` / `piezo_floor_gain`，使两侧对同强度敲击的峰值**大致相等**。
-4. **麦克风增益**：说话或轻敲中间位置，观察「上方麦峰值」「下方麦峰值」，调节 `mic_top_gain` / `mic_bottom_gain` 使两者接近。
-5. **物理间距**：
-   - `mic_spacing_mm = 800`（两麦垂直间距，单位毫米）
-   - `piezo_spacing_mm = 2800`（天花板压电与地板压电的垂直距离，单位毫米）
-6. 点击 **「保存」**。标定参数将通过 `POST /api/calibration` 持久化。
+编辑 [`firmware/include/config.h`](firmware/include/config.h)，填入你的 Wi-Fi 与手机/电脑局域网 IP：
 
-> 增益值含义与单位以 `server/app.py` 中的缩放逻辑为准；标定时以「峰值接近」为目标反复微调即可。
+```c
+#define WIFI_SSID          "你的WiFi名"
+#define WIFI_PASSWORD      "你的WiFi密码"
+#define SERVER_INGEST_URL  "http://192.168.1.100:8765/api/events/ingest"
+```
 
----
-
-## 模拟与快速上手
-
-未接入硬件时，可通过内置模拟快速体验完整流程。
-
-**方式一：Web UI 按钮** —— 顶部四个按钮：
-
-| 按钮 | 场景（scenario） |
-| --- | --- |
-| 模拟楼上敲击 | `upstairs_impact` |
-| 模拟楼下敲击 | `downstairs_impact` |
-| 模拟楼上空气声 | `upstairs_airborne` |
-| 模拟隔壁噪音 | `same_floor` |
-
-**方式二：命令行（curl）**：
+使用 VS Code + PlatformIO 插件或命令行一键编译烧录：
 
 ```bash
-# 生成一条模拟事件
-curl -X POST http://localhost:8765/api/simulate \
-  -H "Content-Type: application/json" \
-  -d '{"scenario":"upstairs_impact"}'
-
-# 查看事件列表
-curl http://localhost:8765/api/events
-
-# 查看单条事件详情
-curl http://localhost:8765/api/events/1
-
-# 下载该事件的立体声 WAV
-curl -o event.wav http://localhost:8765/api/events/1/audio.wav
+cd firmware
+pio run -t upload && pio device monitor
 ```
 
-生成后，左侧「事件时间线」会出现带颜色徽章的事件，点击即可在主面板查看判定横幅、峰值卡片、音频回放与**四通道同步波形**。
+### 2. 安卓手机 Termux 24h 部署（非 Root / Root 通用）
+
+在闲置安卓手机上安装 [F-Droid 版 Termux](https://f-droid.org/packages/com.termux/)，克隆本仓库后一键启动：
+
+```bash
+git clone https://github.com/qianxunslimg/noise-locator.git
+cd noise-locator
+bash scripts/termux_setup.sh
+```
+
+> [!NOTE]
+> - **非 Root 手机**：在系统电池设置中将 Termux 设为「无限制」并在多任务界面锁后台，脚本会自动申请 `termux-wake-lock`。
+> - **Root 手机（Magisk / KernelSU）**：推荐搭配 **ACC (Advanced Charging Controller)** 将电量上限锁在 `50% ~ 60%`，长期插电挂机不伤电池不鼓包。
 
 ---
 
-## Web UI 说明
+## 📏 正式上墙前 10 秒校准
 
-- **事件时间线**：颜色徽章标识方向 —— 🔴 楼上、🔵 楼下、🟠 同层/隔壁、⚪ 不确定；附置信度、`Δt` 与删除按钮。
-- **判定横幅**：大字展示方向结论 + 置信度 + 判定理由（`reason`）。
-- **峰值卡片**：天花板/地板压电峰值、压电能量比 `ΔdB`、麦 GCC-PHAT `Δt`、上下麦峰值等。
-- **四通道同步波形**：天花板压电（红）、地板压电（蓝）、上方麦（橙）、下方麦（绿）四轨对齐，共享同一毫秒级 X 轴。
-- **缩放**：`全局视图` / `首达波 ±50ms` / `起跳瞬间 ±5ms` / `放大` / `缩小`，支持**鼠标拖拽框选放大**，悬停显示十字准线与四通道精确数值。
-- **竖虚线**：白色虚线 = 触发起跳（`onset_ms`）；黄色虚线 = 到达偏移（`onset_ms + piezo_dt_ms`）。
-- **标定面板**：读写 `/api/calibration` 的六项参数。
+不同批次压电片存在 10%~20% 的出厂灵敏度差异，正式粘上天花板/地板前建议做一次快速校准：
+
+1. **先在书桌上测试**：用 30cm/40cm 杜邦线把两块压电片压在书桌左右两端，分别敲左/右两侧，确认波形方向和峰值反应正确。
+2. **串口基准校准**：串口监视器输入 `c` 回车（进入 10 秒基准统计模式），在两颗传感器**正中间**均匀拍手或轻敲 3~5 次，观察四通道峰值比例。
+3. **填入标定系数**：打开网页右上角 **`标定`**，填入增益微调与实际测量间距（`mic_spacing_mm` / `piezo_spacing_mm`），系统会自动持久化并作用于后续所有事件。
+4. **手动抓拍测试**：串口输入 `t` 回车可随时强制触发一次抓拍并推送到手机验证链路。
 
 ---
 
-## REST API 一览
+## 📊 四通道波形可视化与 API
 
+### 零依赖 Web UI（`server/static/index.html`）
+- **四通道对齐时间轴**：`天花板压电（红）` / `地板压电（蓝）` / `上方麦（橙）` / `下方麦（绿）`
+- **交互缩放**：`全局视图`、`首达波 ±50ms`、`起跳瞬间 ±5ms`、鼠标/手指拖拽框选放大、悬停十字光标同步读数
+- **证据留存**：每次事件自动归档至 `server/data/events/<id>/`（含原始 `event.nl01`、48kHz 立体声 `audio.wav` 与 `analysis.json`）
+
+<details>
+<summary>📡 展开查看 REST API 与 NL01 二进制协议说明</summary>
+
+#### REST API
 | 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET | `/api/events` | 事件列表（含判定、置信度、Δt、峰值、`onset_ms`、`simulated`） |
-| GET | `/api/events/{id}` | 单事件详情（含 `analysis`、`onset_ms`、`duration_ms`） |
-| GET | `/api/events/{id}/waveform?start_ms=&end_ms=&max_points=1200` | 波形切片（压电两轨 + 麦两轨，各自带 `t_ms`） |
-| GET | `/api/events/{id}/audio.wav` | 可回放的立体声 WAV |
-| DELETE | `/api/events/{id}` | 删除事件 |
-| POST | `/api/simulate` | 模拟事件，body `{"scenario": "..."}` |
-| GET / POST | `/api/calibration` | 读取 / 保存标定参数 |
+| :--- | :--- | :--- |
+| `POST` | `/api/events/ingest` | 接收 ESP32-S3 上报的 `NL01` 原始二进制包（`application/octet-stream`） |
+| `GET` | `/api/events` | 获取历史事件时间线（含判定结论、置信度、峰值、能量比、`Δt`） |
+| `GET` | `/api/events/{id}` | 获取单条事件详情与默认概览/缩放波形 |
+| `GET` | `/api/events/{id}/waveform?start_ms=-5&end_ms=5&max_points=1200` | 按任意毫秒窗口动态拉取四通道对齐波形（缩放小时返回原始精确采样点） |
+| `GET` | `/api/events/{id}/audio.wav` | 在线播放或下载 48kHz 16-bit 立体声原始录音 |
+| `POST` | `/api/simulate` | 生成模拟事件（`upstairs_impact` / `downstairs_impact` / `upstairs_airborne` / `same_floor`） |
+| `GET / POST` | `/api/calibration` | 读取或更新四通道标定增益与传感器间距 |
+
+#### `NL01` 二进制协议（小端序 48 字节包头）
+Python 解析格式：`struct.Struct('<4sHHQIIIIIHHB7s')`，与 C 端 `firmware/include/protocol.h` 的 `NL01Header` 逐字节对齐：
+- 48 字节包头（魔数 `NL01`、版本、标志位、UTC 毫秒时间戳、麦/压电采样率与帧数、预触发毫秒数、传感器间距、触发源）
+- 紧随 `mic_samples × 2` 个 `int16` 交错立体声 `[top, bottom]`
+- 紧随 `piezo_samples × 2` 个 `int16` 交错双压电 `[ceiling, floor]`
+
+</details>
 
 ---
 
-## 项目结构
+## 📁 项目结构
 
-```
+```text
 noise-locator/
-├── firmware/                   # ESP32-S3 固件（采集 + 数据帧上报）
-├── server/
-│   ├── app.py                  # FastAPI 服务（事件/波形/音频/模拟/标定）
-│   └── static/
-│       └── index.html          # 零依赖 Web UI（纯 HTML/CSS/JS + Canvas）
+├── firmware/                   # ESP32-S3-N16R8 PlatformIO 固件
+│   ├── platformio.ini          # 16MB Flash + 8MB OPI PSRAM 配置
+│   ├── include/
+│   │   ├── config.h            # 安全引脚表、Wi-Fi、采样率与触发阈值
+│   │   └── protocol.h          # 48 字节 NL01 二进制协议头
+│   └── src/main.cpp            # 双核采集 + PSRAM 预触发环缓 + RGB 灯 + HTTP 上报
+├── server/                     # FastAPI 后端与 DSP 定位引擎
+│   ├── protocol.py             # NL01 编解码与校验
+│   ├── analyzer.py             # 压电首达波/dB + 双麦 GCC-PHAT + 融合判定 + 波形切片
+│   ├── storage.py              # SQLite 元数据 + WAV/原始波形归档 + 标定持久化
+│   ├── simulator.py            # 四场景物理级噪音模拟器
+│   ├── app.py                  # FastAPI 接口与静态页面托管
+│   └── static/index.html       # 零依赖离线 Canvas 四通道同步波形工作台
 ├── scripts/
-│   └── termux_setup.sh         # Termux 一键部署与启动脚本
-├── tests/                      # 自动化测试
-└── README.md
+│   └── termux_setup.sh         # 安卓手机 Termux 一键安装与启动脚本
+└── tests/
+    └── test_analyzer_and_api.py # 39 项单元测试（协议 / DSP 精度 / 全接口）
 ```
-
----
-
-## 许可
-
-本项目用于个人维权取证与噪声源定位教育用途，请遵守当地法律法规采集与使用音频证据。
