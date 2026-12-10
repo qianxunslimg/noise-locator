@@ -1,0 +1,17 @@
+.git
+.github
+.codegraph
+.venv
+.venv-pio
+venv
+**/__pycache__
+**/.pytest_cache
+firmware/.pio
+firmware/include/config.local.h
+server/data
+*.wav
+.env
+.local-data
+docs
+.playwright-mcp
+backups

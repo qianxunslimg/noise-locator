@@ -10,4 +10,9 @@ if _REPO_ROOT not in sys.path:
 
 # Redirect all persisted data (SQLite DB, event folders, calibration) to a
 # unique temporary directory so tests never touch the real server/data/.
-os.environ["NOISE_LOCATOR_DATA_DIR"] = tempfile.mkdtemp(prefix="noise_locator_test_")
+_DATA_DIR = tempfile.TemporaryDirectory(prefix="noise_locator_test_")
+os.environ["NOISE_LOCATOR_DATA_DIR"] = _DATA_DIR.name
+
+
+def pytest_sessionfinish(session, exitstatus):
+    _DATA_DIR.cleanup()

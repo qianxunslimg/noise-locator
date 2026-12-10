@@ -40,16 +40,16 @@ ok()    { printf '\033[1;32m[完成]\033[0m %s\n' "$*"; }
 err()   { printf '\033[1;31m[错误]\033[0m %s\n' "$*"; }
 
 INSTALL=1
-SERVE=0
 USE_LOCK=1
 for arg in "$@"; do
   case "$arg" in
-    --install) INSTALL=1; SERVE=0 ;;
-    --serve)   INSTALL=0; SERVE=1 ;;
+    --install) INSTALL=1 ;;
+    --serve)   INSTALL=0 ;;
     --no-lock) USE_LOCK=0 ;;
     -h|--help)
       sed -n '2,40p' "${BASH_SOURCE[0]}"
       exit 0 ;;
+    *) err "未知参数：$arg"; exit 2 ;;
   esac
 done
 
@@ -68,11 +68,11 @@ fi
 if [ "$USE_LOCK" = "1" ]; then
   if command -v termux-wake-lock >/dev/null 2>&1; then
     termux-wake-lock
-    ok "已申请 wake-lock（屏幕常亮/后台保活）"
+    ok "已申请 wake-lock（保持 CPU 运行；仍需关闭系统电池优化）"
     info "如需释放： termux-wake-unlock"
   else
-    warn "未安装 termux-api，跳过 wake-lock。"
-    warn "可选安装： pkg install termux-api"
+    warn "当前环境未提供 termux-wake-lock，跳过。"
+    warn "可检查并更新 termux-tools。"
   fi
 fi
 
@@ -85,14 +85,14 @@ if [ "$INSTALL" = "1" ]; then
 
   info "安装 Python、编译链与数值库……"
   # python-numpy / python-scipy 为 Termux 预编译包，比 pip 源码编译更快更稳。
-  pkg install -y python clang python-pip python-numpy python-scipy
+  pkg install -y python clang rust make pkg-config python-pip python-numpy python-scipy
 
   info "安装 termux-api（提供 wake-lock / 网络信息查询）……"
   pkg install -y termux-api || warn "termux-api 安装失败（不影响服务启动）"
 
   info "安装 Python Web 依赖（fastapi / uvicorn）……"
-  python -m pip install --upgrade pip
-  python -m pip install fastapi uvicorn
+  # Termux 的 pip 由 pkg 管理，不能用 pip 自升级；数值库沿用系统预编译包。
+  python -m pip install -r "$SERVER_DIR/requirements-web.txt"
 
   ok "依赖安装完成"
 fi
@@ -104,7 +104,7 @@ info "正在获取本机局域网 IP……"
 LAN_IP=""
 if command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
   # termux-api 提供的 Wi-Fi 信息
-  LAN_IP="$(termux-wifi-connectioninfo 2>/dev/null | grep -oE '"ip"[^,]*' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+  LAN_IP="$(timeout 3s termux-wifi-connectioninfo 2>/dev/null | grep -oE '"ip"[^,]*' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
 fi
 if [ -z "$LAN_IP" ]; then
   # 兜底：从 ifconfig / ip 输出中提取常见私网地址
@@ -126,7 +126,7 @@ if [ ! -d "$SERVER_DIR" ]; then
   exit 1
 fi
 
-cd "$SERVER_DIR"
+cd "$REPO_DIR"
 
 # 首次运行若使用虚拟环境可取消下方注释：
 # if [ ! -d .venv ]; then python -m venv .venv; fi
@@ -134,25 +134,4 @@ cd "$SERVER_DIR"
 
 info "启动服务（端口 $PORT，监听 0.0.0.0）……"
 info "按 Ctrl+C 停止服务。"
-exec python -m uvicorn app:app --host 0.0.0.0 --port "$PORT"
-
-# =============================================================================
-#  附录（可选）：Root 手机的 ACC 充电控制，将电量上限限制在 60% 以延长电池寿命
-#
-#  长时间挂机采集时，保持 100% 满电会加速电池老化。若手机已 Root，可启用
-#  Termux 的充电限制：
-#
-#      # 安装 root 仓库与充电限制工具
-#      pkg install root-repo -y
-#      pkg install termux-charging-limit -y
-#
-#      # 限制充电到 60%（到达该电量后停止充电）
-#      termux-charging-limit 60
-#
-#      # 查看当前设置 / 解除限制
-#      termux-charging-limit
-#      termux-charging-limit -d
-#
-#  非 Root 手机无法直接控制充电，建议使用带充电保护功能的电源管理 App，
-#  或使用支持断电阈值的智能插座。
-# =============================================================================
+exec python -m uvicorn server.app:app --host 0.0.0.0 --port "$PORT"

@@ -24,10 +24,19 @@
 // ---------------------------------------------------------------------------
 // Networking
 // ---------------------------------------------------------------------------
+#if __has_include("config.local.h")
+#include "config.local.h"
+#endif
+#ifndef WIFI_SSID
 #define WIFI_SSID            "YOUR_WIFI_SSID"
+#endif
+#ifndef WIFI_PASSWORD
 #define WIFI_PASSWORD        "YOUR_WIFI_PASSWORD"
+#endif
 
+#ifndef SERVER_INGEST_URL
 #define SERVER_INGEST_URL    "http://192.168.1.100:8765/api/events/ingest"
+#endif
 #define NTP_SERVER           "pool.ntp.org"
 
 // ---------------------------------------------------------------------------
@@ -66,3 +75,9 @@
 #define PIEZO_TRIGGER_MARGIN 800     // ADC counts of deviation above DC floor
 #define PIEZO_MIN_AMPLITUDE  1200    // absolute deviation threshold (ADC counts)
 #define TRIGGER_COOLDOWN_MS  5000    // minimum time between events
+
+// 默认标准 I2S 双声道内存顺序为 Left、Right；实板分别敲击两麦确认。
+#ifndef MIC_SWAP_CHANNELS
+#define MIC_SWAP_CHANNELS    0
+#endif
+#define UPLOAD_MAX_ATTEMPTS  5

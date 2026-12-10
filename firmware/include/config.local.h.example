@@ -1,0 +1,7 @@
+#pragma once
+// 复制为 config.local.h 后填写；该文件已被 Git 和 Docker 构建忽略。
+#define WIFI_SSID "YOUR_WIFI_SSID"
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
+#define SERVER_INGEST_URL "http://192.168.1.100:8765/api/events/ingest"
+// 若逐麦敲击验证发现通道方向相反，可设为 1。
+#define MIC_SWAP_CHANNELS 0

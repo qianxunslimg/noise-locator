@@ -7,6 +7,7 @@ import os
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from . import storage
 from .analyzer import analyze_event, extract_waveform_window
@@ -17,6 +18,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 app = FastAPI(title="noise-locator DSP API", version="1.0.0")
+MAX_INGEST_BYTES = 8 * 1024 * 1024
 
 # ensure data directories exist on import
 storage.ensure_dirs()
@@ -45,16 +47,29 @@ def health():
 # --------------------------------------------------------------------------
 @app.post("/api/events/ingest")
 async def ingest_event(request: Request):
-    raw = await request.body()
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if len(chunks) + len(chunk) > MAX_INGEST_BYTES:
+            raise HTTPException(status_code=413, detail="NL01 payload exceeds 8 MiB")
+        chunks.extend(chunk)
+    key = request.headers.get("Idempotency-Key")
+    if key is not None and (not key or len(key) > 128 or not key.isascii()):
+        raise HTTPException(status_code=400, detail="invalid Idempotency-Key")
+    return await run_in_threadpool(_ingest, bytes(chunks), key)
+
+
+def _ingest(raw: bytes, key: str | None):
     try:
         event = decode_event(raw)
+        if not event.header.mic_valid or not event.header.piezo_valid:
+            raise ValueError("both mic and piezo blocks must be marked valid")
+        calibration = storage.load_calibration()
+        analysis = analyze_event(event, calibration)
+        return storage.save_event(event, analysis, raw=raw, request_key=key)
+    except storage.IdempotencyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"invalid NL01 payload: {exc}")
-
-    calibration = storage.load_calibration()
-    analysis = analyze_event(event, calibration)
-    result = storage.save_event(event, analysis)
-    return result
 
 
 def _flatten_for_ui(record: dict, analysis: dict | None, duration_ms: float | None = None) -> dict:
@@ -75,8 +90,8 @@ def _flatten_for_ui(record: dict, analysis: dict | None, duration_ms: float | No
                 "mic_dt_ms": mic.get("dt_ms"),
                 "piezo_ceiling_peak": (piezo.get("ceiling") or {}).get("max_abs"),
                 "piezo_floor_peak": (piezo.get("floor") or {}).get("max_abs"),
-                "mic_top_peak": (mic.get("top") or {}).get("max_abs"),
-                "mic_bottom_peak": (mic.get("bottom") or {}).get("max_abs"),
+                "mic_top_peak": (mic.get("top") or {}).get("peak"),
+                "mic_bottom_peak": (mic.get("bottom") or {}).get("peak"),
                 "onset_ms": analysis.get("onset_ms", record.get("onset_ms")),
             }
         )
@@ -86,13 +101,13 @@ def _flatten_for_ui(record: dict, analysis: dict | None, duration_ms: float | No
 
 
 @app.get("/api/events")
-def list_events(limit: int = Query(50, ge=1, le=500)):
-    rows = storage.list_events(limit)
+def list_events(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
+    rows = storage.list_events(limit + 1, offset)
     enriched = [
         _flatten_for_ui(r, storage.load_analysis(r["id"]))
-        for r in rows
+        for r in rows[:limit]
     ]
-    return {"events": enriched}
+    return {"events": enriched, "has_more": len(rows) > limit, "offset": offset}
 
 
 def _get_event_with_analysis(event_id: str) -> dict:
@@ -147,9 +162,18 @@ def get_waveform(
     event = data["event"]
     onset_ms = data["analysis"].get("onset_ms", event.header.pre_trigger_ms)
     try:
-        return extract_waveform_window(
+        waveform = extract_waveform_window(
             event, start_ms, end_ms, max_points=max_points, onset_ms=onset_ms
         )
+        # 每个通道的标记转换到同一个相对时间轴；楼下先到时不能直接加有符号 dt。
+        piezo = data["analysis"].get("piezo", {})
+        waveform["markers_ms"] = {
+            "piezo_" + name: stats["onset_ms"] - onset_ms
+            for name, stats in (("ceiling", piezo.get("ceiling", {})),
+                                ("floor", piezo.get("floor", {})))
+            if stats.get("onset_ms") is not None
+        }
+        return waveform
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -173,6 +197,15 @@ def delete_event(event_id: str):
     return {"deleted": event_id}
 
 
+@app.get("/api/events/{event_id}/export.zip")
+def export_event(event_id: str):
+    archive = storage.export_event(event_id)
+    if archive is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    return Response(archive, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{event_id}.zip"'})
+
+
 # --------------------------------------------------------------------------
 # calibration
 # --------------------------------------------------------------------------
@@ -189,7 +222,10 @@ async def set_calibration(request: Request):
         raise HTTPException(status_code=400, detail="body must be JSON")
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
-    return storage.save_calibration(payload)
+    try:
+        return await run_in_threadpool(storage.save_calibration, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # --------------------------------------------------------------------------
@@ -207,7 +243,13 @@ async def simulate(request: Request):
             status_code=400,
             detail=f"scenario must be one of {list(SCENARIOS)}",
         )
-    timestamp_ms = int(payload.get("timestamp_ms", 0))
+    timestamp_ms = payload.get("timestamp_ms", 0)
+    if type(timestamp_ms) is not int or not 0 <= timestamp_ms <= 2**63 - 1:
+        raise HTTPException(status_code=400, detail="timestamp_ms must be a non-negative 64-bit integer")
+    return await run_in_threadpool(_simulate, scenario, timestamp_ms)
+
+
+def _simulate(scenario: str, timestamp_ms: int):
     event = generate_event(scenario, timestamp_ms=timestamp_ms)
     calibration = storage.load_calibration()
     analysis = analyze_event(event, calibration)

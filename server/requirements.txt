@@ -1,6 +1,3 @@
-fastapi
-uvicorn
-numpy
-scipy
-pytest
-httpx
+-r requirements-web.txt
+numpy==2.2.6
+scipy==1.15.3

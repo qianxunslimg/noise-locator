@@ -1,9 +1,10 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<link rel="icon" href="data:,">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>噪音源定位与四通道波形存证系统</title>
+<title>噪声记录与四通道方向分析</title>
 <style>
   :root {
     --bg: #0a0e14;
@@ -157,7 +158,8 @@
   .event-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .event-time { font-size: 13px; font-weight: 600; }
   .event-id { font-size: 11px; color: var(--muted); }
-  .event-stats { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+  .event-meta .event-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .event-stats { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-end; gap: 2px; }
   .event-conf { font-size: 12px; color: var(--accent); }
   .event-dt { font-size: 11px; color: var(--muted); }
   .event-del {
@@ -367,7 +369,7 @@
 
 <header class="topbar">
   <div class="brand">
-    <h1>噪音源定位与四通道波形存证系统</h1>
+    <h1>噪声记录与四通道方向分析</h1>
     <div class="subtitle">ESP32-S3 · 双INMP441 · 双压电 · GCC-PHAT</div>
   </div>
   <div class="sim-buttons">
@@ -387,6 +389,11 @@
       <button id="refresh-btn">刷新</button>
     </div>
     <ul class="event-list" id="event-list"></ul>
+    <div class="sidebar-head">
+      <button id="page-prev" disabled>上一页</button>
+      <span id="page-label">第 1 页</span>
+      <button id="page-next" disabled>下一页</button>
+    </div>
   </aside>
 
   <main class="main">
@@ -402,10 +409,11 @@
       <div class="audio-panel">
         <audio id="audio" controls></audio>
         <a id="audio-download" href="#" download>下载 WAV</a>
+        <a id="event-export" href="#" download>导出事件 ZIP</a>
       </div>
       <div class="waveform-panel">
         <div class="waveform-toolbar">
-          <span class="title">四通道同步波形</span>
+          <span class="title">四通道原始波形</span>
           <span class="range" id="range-label"></span>
           <span class="spacer"></span>
           <button data-zoom="global">全局视图</button>
@@ -415,7 +423,7 @@
           <button data-zoom="out">缩小</button>
         </div>
         <canvas id="waveform"></canvas>
-        <div class="canvas-hint">拖拽框选放大 · 悬停查看精确时间与四通道数值 · 虚线=起跳 / 到达偏移</div>
+        <div class="canvas-hint" id="waveform-hint">拖拽框选放大 · 起跳为 0ms · 每通道独立幅度刻度</div>
       </div>
     </div>
   </main>
@@ -424,13 +432,14 @@
 <div class="modal-mask" id="cal-modal" style="display:none;">
   <div class="modal">
     <h2>通道标定</h2>
+    <p>间距单位为 mm，留空沿用设备值。修改只影响之后的新事件。</p>
     <div class="cal-grid">
-      <div class="field"><label>天花板压电增益 piezo_ceiling_gain</label><input type="number" step="0.01" id="f-piezo_ceiling_gain"></div>
-      <div class="field"><label>地板压电增益 piezo_floor_gain</label><input type="number" step="0.01" id="f-piezo_floor_gain"></div>
-      <div class="field"><label>上方麦增益 mic_top_gain</label><input type="number" step="0.01" id="f-mic_top_gain"></div>
-      <div class="field"><label>下方麦增益 mic_bottom_gain</label><input type="number" step="0.01" id="f-mic_bottom_gain"></div>
-      <div class="field"><label>麦克风间距 mic_spacing_mm</label><input type="number" step="1" id="f-mic_spacing_mm"></div>
-      <div class="field"><label>压电间距 piezo_spacing_mm</label><input type="number" step="1" id="f-piezo_spacing_mm"></div>
+      <div class="field"><label for="f-piezo_ceiling_gain">天花板压电增益 piezo_ceiling_gain</label><input type="number" step="0.01" id="f-piezo_ceiling_gain"></div>
+      <div class="field"><label for="f-piezo_floor_gain">地板压电增益 piezo_floor_gain</label><input type="number" step="0.01" id="f-piezo_floor_gain"></div>
+      <div class="field"><label for="f-mic_top_gain">上方麦增益 mic_top_gain</label><input type="number" step="0.01" id="f-mic_top_gain"></div>
+      <div class="field"><label for="f-mic_bottom_gain">下方麦增益 mic_bottom_gain</label><input type="number" step="0.01" id="f-mic_bottom_gain"></div>
+      <div class="field"><label for="f-mic_spacing_mm">麦克风间距 mic_spacing_mm</label><input type="number" step="1" id="f-mic_spacing_mm"></div>
+      <div class="field"><label for="f-piezo_spacing_mm">压电间距 piezo_spacing_mm</label><input type="number" step="1" id="f-piezo_spacing_mm"></div>
     </div>
     <div class="modal-actions">
       <button id="cal-cancel">取消</button>
@@ -469,6 +478,7 @@
   /* ================= 状态 ================= */
   var state = {
     events: [],
+    page: 0,
     selectedId: null,
     detail: null,
     waveform: null,
@@ -478,6 +488,8 @@
     cal: null
   };
   var wfReqId = 0;
+  var detailReqId = 0;
+  var listReqId = 0;
 
   function $(id) { return document.getElementById(id); }
 
@@ -615,7 +627,8 @@
       time.textContent = fmtTime(ev.created_at);
       var idEl = document.createElement('span');
       idEl.className = 'event-id';
-      idEl.textContent = '#' + ev.id + (ev.simulated ? ' · 模拟' : '');
+      idEl.textContent = '#' + ev.id.slice(0, 8) + (ev.simulated ? ' · 模拟' : '');
+      idEl.title = ev.id;
       metaDiv.appendChild(time);
       metaDiv.appendChild(idEl);
 
@@ -623,7 +636,7 @@
       stats.className = 'event-stats';
       var conf = document.createElement('span');
       conf.className = 'event-conf';
-      conf.textContent = ev.confidence != null ? (Math.round(ev.confidence > 1 ? ev.confidence : ev.confidence * 100) + '%') : '—';
+      conf.textContent = ev.confidence != null ? ('评分 ' + Math.round(ev.confidence) + '/100') : '—';
       var dt = document.createElement('span');
       dt.className = 'event-dt';
       dt.textContent = 'Δt ' + fmtDt(ev.piezo_dt_ms != null ? ev.piezo_dt_ms : ev.mic_dt_ms);
@@ -649,11 +662,18 @@
   }
 
   async function loadEvents(autoSelectNewest) {
+    var rid = ++listReqId;
+    if (autoSelectNewest) state.page = 0;
     try {
-      var data = await api('/api/events');
+      var data = await api('/api/events?limit=50&offset=' + state.page * 50);
+      if (rid !== listReqId) return;
       state.events = sortEvents(data.events || []);
+      $('page-prev').disabled = state.page === 0;
+      $('page-next').disabled = !data.has_more;
+      $('page-label').textContent = '第 ' + (state.page + 1) + ' 页';
       setConn(true);
     } catch (e) {
+      if (rid !== listReqId) return;
       setConn(false);
       if (state.events.length === 0) {
         $('event-list').innerHTML = '<li style="padding:16px;color:var(--red);font-size:13px;">无法连接服务器</li>';
@@ -683,11 +703,16 @@
   }
 
   async function selectEvent(id) {
+    var rid = ++detailReqId;
+    ++wfReqId;
     state.selectedId = id;
     renderEventList();
     try {
-      state.detail = await api('/api/events/' + id);
-      var onset = num(state.detail.onset_ms) || 500;
+      var detail = await api('/api/events/' + id);
+      if (rid !== detailReqId) return;
+      state.detail = detail;
+      var onset = num(state.detail.onset_ms);
+      if (onset == null) onset = 500;
       var dur = num(state.detail.duration_ms);
       if (dur == null || dur <= 0) dur = 3000;
       state.view.fullStart = -onset;
@@ -697,6 +722,7 @@
       setAudio(id);
       setView(-50, 50);
     } catch (e) {
+      if (rid !== detailReqId) return;
       toast('加载详情失败: ' + e.message, 'error');
     }
   }
@@ -705,6 +731,7 @@
     var url = '/api/events/' + id + '/audio.wav';
     $('audio').src = url;
     $('audio-download').href = url;
+    $('event-export').href = '/api/events/' + id + '/export.zip';
   }
 
   function renderDetail() {
@@ -712,11 +739,11 @@
     showDetail();
     var meta = verdictMeta(d.verdict);
     var banner = $('verdict-banner');
-    var confPct = d.confidence != null ? Math.round(d.confidence > 1 ? d.confidence : d.confidence * 100) : null;
+    var confPct = d.confidence != null ? Math.round(d.confidence) : null;
     banner.innerHTML =
       '<div class="verdict-tag" style="background:' + meta.color + '">' + esc(verdictLabel(d)) + '</div>' +
       '<div class="verdict-info">' +
-        '<div class="verdict-confidence">置信度 <b>' + (confPct != null ? confPct + '%' : '—') + '</b>' +
+        '<div class="verdict-confidence" title="规则评分，不代表真实定位准确率">规则评分 <b>' + (confPct != null ? confPct + '/100' : '—') + '</b>' +
           (d.simulated ? ' <span class="event-id">· 模拟数据</span>' : '') +
         '</div>' +
         '<div class="verdict-reason">' + esc(d.reason || d.verdict_label || '') + '</div>' +
@@ -736,6 +763,7 @@
       '<span>事件 #' + esc(d.id) + '</span>' +
       '<span>起跳 onset_ms: ' + fmt(d.onset_ms, 2) + '</span>' +
       '<span>时长 duration_ms: ' + fmt(d.duration_ms, 2) + '</span>' +
+      (d.flags && d.flags.alignment_estimated ? '<span>麦克风与压电之间为软件估计对齐</span>' : '') +
       '<span>记录时间: ' + fmtTime(d.created_at) + '</span>';
   }
 
@@ -773,16 +801,6 @@
   /* ================= 波形 ================= */
   var canvas = $('waveform');
   var ctx = canvas.getContext('2d');
-
-  function onsetMs() {
-    if (state.detail && state.detail.onset_ms != null) return num(state.detail.onset_ms);
-    if (state.waveform && state.waveform.onset_ms != null) return num(state.waveform.onset_ms);
-    return null;
-  }
-  function piezoDtMs() {
-    if (state.detail && state.detail.piezo_dt_ms != null) return num(state.detail.piezo_dt_ms);
-    return null;
-  }
 
   function trackData(wf, key) {
     if (!wf) return { t: null, v: null };
@@ -950,12 +968,14 @@
     ctx.fillText('时间 (ms)', right - 60, bottom + 6);
 
     // 触发起跳 / 到达偏移 竖虚线
-    var oms = onsetMs();
-    var pdt = piezoDtMs();
-    drawMarkerLine(oms, '起跳 ' + (oms != null ? oms.toFixed(1) + 'ms' : ''), '#ffffff');
-    if (pdt != null) {
-      drawMarkerLine(oms != null ? oms + pdt : null, '到达偏移 ' + pdt.toFixed(3) + 'ms', '#facc15');
-    }
+    var markerRow = 0;
+    drawMarkerLine(0, '起跳 0ms', '#ffffff');
+    var markers = state.waveform ? state.waveform.markers_ms || {} : {};
+    Object.keys(markers).forEach(function (key) {
+      if (Math.abs(markers[key]) < 0.001) return;
+      drawMarkerLine(markers[key], (key === 'piezo_ceiling' ? '天花板' : '地板') +
+        '起跳 ' + markers[key].toFixed(3) + 'ms', '#facc15');
+    });
 
     // 拖拽选区
     if (state.dragging) {
@@ -989,9 +1009,11 @@
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
       var lw = ctx.measureText(label).width + 6;
-      ctx.fillRect(mx2 + 4, top + 4, lw, 16);
+      var labelX = Math.max(left, Math.min(mx2 + 4, right - lw));
+      var labelY = top + 4 + markerRow++ * 18;
+      ctx.fillRect(labelX, labelY, lw, 16);
       ctx.fillStyle = '#0a0e14';
-      ctx.fillText(label, mx2 + 7, top + 6);
+      ctx.fillText(label, labelX + 3, labelY + 2);
     }
   }
 
@@ -1031,7 +1053,7 @@
     ctx.setLineDash([]);
 
     // 每通道采样点
-    var lines = ['t = ' + t.toFixed(3) + ' ms'];
+    var lines = ['t = ' + t.toFixed(3) + ' ms（插值）'];
     for (var i = 0; i < TRACKS.length; i++) {
       var trk = TRACKS[i];
       var td = trackData(state.waveform, trk.key);
@@ -1098,6 +1120,8 @@
       var wf = await api('/api/events/' + id + '/waveform?start_ms=' + s + '&end_ms=' + e + '&max_points=1200');
       if (rid !== wfReqId) return;
       state.waveform = wf;
+      $('waveform-hint').textContent = (wf.decimated ? '概览：保留极值的抽样折线，需放大后判断起跳' : '原始采样点；光标数值为相邻点插值') +
+        ' · 起跳为 0ms · 每通道独立幅度刻度';
       drawWaveform();
     } catch (err) {
       if (rid !== wfReqId) return;
@@ -1200,15 +1224,21 @@
   /* ================= 标定 ================= */
   function openCal() {
     $('cal-modal').style.display = 'flex';
-    if (!state.cal) loadCalibration();
+    loadCalibration();
+  }
+  function setCalBusy(busy) {
+    $('cal-save').disabled = busy;
+    CAL_FIELDS.forEach(function (key) { $('f-' + key).disabled = busy; });
   }
   function closeCal() {
     $('cal-modal').style.display = 'none';
   }
   async function loadCalibration() {
+    setCalBusy(true);
     try {
       state.cal = await api('/api/calibration');
       fillCalForm();
+      setCalBusy(false);
     } catch (e) {
       toast('读取标定失败: ' + e.message, 'error');
     }
@@ -1222,20 +1252,26 @@
     }
   }
   async function saveCalibration() {
+    if ($('cal-save').disabled) return;
     var body = {};
     for (var i = 0; i < CAL_FIELDS.length; i++) {
       var f = CAL_FIELDS[i];
       var v = $('f-' + f).value;
-      if (v === '') continue;
+      if (v === '') {
+        if (f.endsWith('_spacing_mm')) body[f] = null;
+        continue;
+      }
       body[f] = Number(v);
     }
     try {
-      await api('/api/calibration', { method: 'POST', body: body });
-      state.cal = body;
+      setCalBusy(true);
+      state.cal = await api('/api/calibration', { method: 'POST', body: body });
       toast('标定已保存', 'ok');
       closeCal();
     } catch (e) {
       toast('保存失败: ' + e.message, 'error');
+    } finally {
+      setCalBusy(false);
     }
   }
 
@@ -1244,6 +1280,8 @@
     btn.addEventListener('click', function () { simulate(btn.dataset.scenario); });
   });
   $('refresh-btn').addEventListener('click', function () { loadEvents(false); });
+  $('page-prev').addEventListener('click', function () { state.page = Math.max(0, state.page - 1); loadEvents(false); });
+  $('page-next').addEventListener('click', function () { state.page++; loadEvents(false); });
   $('cal-open').addEventListener('click', openCal);
   $('cal-cancel').addEventListener('click', closeCal);
   $('cal-save').addEventListener('click', saveCalibration);
@@ -1265,7 +1303,7 @@
   /* ================= 初始化 ================= */
   showEmpty();
   loadEvents(true);
-  setInterval(function () { loadEvents(false); }, 4000);
+  setInterval(function () { if (state.page === 0 && !document.hidden) loadEvents(false); }, 4000);
 })();
 </script>
 </body>

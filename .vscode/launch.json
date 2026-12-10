@@ -1,0 +1,23 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "后端：本地断点调试",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": ["server.app:app", "--host", "127.0.0.1", "--port", "8766"],
+      "cwd": "${workspaceFolder}",
+      "env": {"NOISE_LOCATOR_DATA_DIR": "${workspaceFolder}/.local-data"},
+      "justMyCode": true
+    },
+    {
+      "name": "后端：连接 Compose 调试",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": {"host": "127.0.0.1", "port": 5678},
+      "pathMappings": [{"localRoot": "${workspaceFolder}", "remoteRoot": "/app"}],
+      "justMyCode": true
+    }
+  ]
+}

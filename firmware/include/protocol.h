@@ -28,12 +28,13 @@ enum NL01Flags : uint16_t {
     FLAG_MIC_VALID   = (1u << 0),  // mic payload present
     FLAG_PIEZO_VALID = (1u << 1),  // piezo payload present
     FLAG_SIMULATED   = (1u << 2),  // data was synthesised, not captured
+    FLAG_ALIGNMENT_ESTIMATED = (1u << 3), // I2S/ADC 跨外设对齐为软件估计
 };
 
 struct NL01Header {
     char     magic[4];          // {'N','L','0','1'}
     uint16_t version;           // 1
-    uint16_t flags;             // bit0 mic_valid, bit1 piezo_valid, bit2 simulated
+    uint16_t flags;             // bit0 mic_valid, bit1 piezo_valid, bit2 simulated, bit3 alignment_estimated
     uint64_t timestamp_ms;      // UTC epoch milliseconds (0 if unsynced)
     uint32_t mic_sample_rate;   // 48000
     uint32_t mic_samples;       // number of stereo frames

@@ -3,7 +3,7 @@
 // Hybrid Arduino / ESP-IDF implementation:
 //   * Core 1 ("acq"): continuously samples I2S0 (2x INMP441) + ADC1 DMA
 //     (2x piezo) into PSRAM ring buffers, tracks a dynamic noise floor,
-//     detects threshold crossings and freezes a synchronized 4-channel
+//     detects threshold crossings and freezes a software-aligned 4-channel
 //     pre/post-trigger snapshot.
 //   * Core 0 ("upl"): Wi-Fi, NTP time sync, HTTP POST of the NL01 packet,
 //     onboard RGB LED state and the serial command console.
@@ -13,6 +13,7 @@
 #include <HTTPClient.h>
 
 #include <math.h>
+#include <atomic>
 #include <sys/time.h>
 #include <esp_timer.h>
 #include <driver/i2s.h>
@@ -22,6 +23,7 @@
 
 #include "config.h"
 #include "protocol.h"
+#include "capture.h"
 
 // -----------------------------------------------------------------------------
 // Derived sizes (all counts are "frames"; one frame == one sample per channel)
@@ -35,9 +37,19 @@ static const uint32_t MIC_PRE_FRAMES =
 static const uint32_t PIEZO_PRE_FRAMES =
     (uint32_t)PIEZO_SAMPLE_RATE * PRE_TRIGGER_MS / 1000u;                     // 10000
 
-// Real-time chunk sizes (kept similar in duration so both streams stay in lock-step).
-static const uint32_t MIC_CHUNK_FRAMES = 512;   // ~10.7 ms of audio
-static const uint32_t ADC_CHUNK_BYTES  = 800;   // 200 frames * 4 B  -> ~10 ms
+// 两路均非阻塞轮询，互不限制吞吐量；块大小不用于证明同步。
+static const uint32_t MIC_CHUNK_FRAMES = 256;   // 约 5.33ms
+static const uint32_t ADC_CHUNK_BYTES  = 2048;   // 256 双通道帧；TYPE2 每次转换占 4B
+
+// 环形区额外保留 500ms，容纳块边界和软件调度的尾部超出。
+static const uint32_t MIC_RING_FRAMES = MIC_FRAMES_WINDOW + MIC_SAMPLE_RATE / 2;
+static const uint32_t PIEZO_RING_FRAMES = PIEZO_FRAMES_WINDOW + PIEZO_SAMPLE_RATE / 2;
+static noise::CaptureWindow g_micWindow, g_piezoWindow;
+static noise::AdcPairDecoder g_adcDecoder;
+static QueueHandle_t g_i2sEvents = nullptr;
+static uint64_t g_micLastUs = 0, g_piezoLastUs = 0;
+static uint32_t g_captureDropped = 0, g_dmaResets = 0;
+static uint32_t g_eventSequence = 0, g_bootNonce = 0;
 
 // Number of ping-pong snapshot buffers.
 static const uint8_t SNAPSHOT_BUFFERS = 2;
@@ -54,15 +66,13 @@ static uint8_t *g_packetBuf = nullptr;   // header + mic payload + piezo payload
 // -----------------------------------------------------------------------------
 // Acquisition state (Core 1)
 // -----------------------------------------------------------------------------
-static volatile uint32_t g_micIdx   = 0;   // ring write index, in frames
-static volatile uint32_t g_piezoIdx = 0;
+static uint64_t g_micIdx   = 0;   // ring write index, in frames
+static uint64_t g_piezoIdx = 0;
 
-static uint32_t g_micFloor[MIC_CHANNELS]     = {0, 0};    // EMA of |sample|
-static uint32_t g_piezoFloor[PIEZO_CHANNELS] = {0, 0};    // EMA of raw ADC (DC)
+static noise::NoiseFloor g_micFloor[MIC_CHANNELS];    // EMA of |sample|
+static noise::NoiseFloor g_piezoFloor[PIEZO_CHANNELS];    // EMA of raw ADC (DC)
 
 static volatile bool     g_capturing   = false;
-static volatile uint32_t g_trigMicIdx  = 0;
-static volatile uint32_t g_trigPiezoIdx = 0;
 static volatile uint8_t  g_trigSource  = TRIGGER_MANUAL;
 static volatile uint64_t g_trigStartUs = 0;
 static volatile uint64_t g_trigUptimeUs = 0;
@@ -70,9 +80,9 @@ static uint8_t           g_snapIdx     = 0;
 static uint64_t          g_lastTriggerUs = 0;
 
 // Cross-task signals.
-static volatile bool g_manualTrigger      = false;
-static volatile uint8_t g_pendingSource    = 0;   // set by acq on trigger
-static volatile bool g_calibRequested     = false;
+static std::atomic<bool> g_manualTrigger{false};
+static std::atomic<uint8_t> g_pendingSource{0};   // set by acq on trigger
+static std::atomic<bool> g_calibRequested{false};
 
 // Calibration accumulators (Core 1).
 static uint32_t g_peak[4] = {0, 0, 0, 0};
@@ -97,6 +107,7 @@ typedef struct {
     uint32_t micSamples;
     uint32_t piezoSamples;
     uint64_t trigUptimeUs;
+    uint32_t sequence;
 } TriggerEvent;
 
 // -----------------------------------------------------------------------------
@@ -122,12 +133,6 @@ static void setLedForSource(uint8_t src) {
     }
 }
 
-// Symmetric exponential moving average (integer, division factor 1024).
-static inline uint32_t emaToward(uint32_t v, uint32_t target) {
-    if (target > v) return v + (target - v) / 1024u;
-    return v - (v - target) / 1024u;
-}
-
 static void fatal(const char *msg) {
     Serial.printf("FATAL: %s\n", msg);
     for (;;) {
@@ -149,10 +154,10 @@ static void initI2S() {
     cfg.channel_format       = I2S_CHANNEL_FMT_RIGHT_LEFT;   // stereo
     cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;    // Philips
     cfg.intr_alloc_flags     = ESP_INTR_FLAG_LEVEL1;
-    cfg.dma_buf_count        = 8;
+    cfg.dma_buf_count        = 16;
     cfg.dma_buf_len          = 256;                          // 256 frames * 8 B = 2 KB
-    cfg.use_apll             = true;                         // exact 48 kHz
-    ESP_ERROR_CHECK(i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL));
+    cfg.use_apll             = false;                        // S3 使用 PLL 时钟；实测采样率见验收文档
+    ESP_ERROR_CHECK(i2s_driver_install(I2S_NUM_0, &cfg, 64, &g_i2sEvents));
 
     i2s_pin_config_t pins = {};
     pins.mck_io_num   = I2S_PIN_NO_CHANGE;   // INMP441 has no MCLK
@@ -168,7 +173,7 @@ static void initI2S() {
 
 static void initADC() {
     adc_digi_init_config_t initCfg = {};
-    initCfg.max_store_buf_size  = 4096;
+    initCfg.max_store_buf_size  = 16384;
     initCfg.conv_num_each_intr  = 256;    // bytes per interrupt
     initCfg.adc1_chan_mask      = (1u << PIEZO_CEILING_ADC_CH) |
                                   (1u << PIEZO_FLOOR_ADC_CH);
@@ -178,11 +183,11 @@ static void initADC() {
     static adc_digi_pattern_config_t pattern[PIEZO_CHANNELS];
     pattern[0].atten     = ADC_ATTEN_DB_12;
     pattern[0].channel   = PIEZO_CEILING_ADC_CH;
-    pattern[0].unit      = ADC_UNIT_1;
+    pattern[0].unit      = 0;  // pattern 使用零基编号：ADC1 = 0
     pattern[0].bit_width = SOC_ADC_DIGI_MAX_BITWIDTH;
     pattern[1].atten     = ADC_ATTEN_DB_12;
     pattern[1].channel   = PIEZO_FLOOR_ADC_CH;
-    pattern[1].unit      = ADC_UNIT_1;
+    pattern[1].unit      = 0;
     pattern[1].bit_width = SOC_ADC_DIGI_MAX_BITWIDTH;
 
     adc_digi_configuration_t digCfg = {};
@@ -201,50 +206,83 @@ static void initADC() {
 // -----------------------------------------------------------------------------
 // Trigger capture (runs on Core 1)
 // -----------------------------------------------------------------------------
-static void attemptTrigger(uint8_t source) {
-    if (g_capturing) return;
+static void attemptTrigger(uint8_t source, uint64_t triggerUs) {
+    if (g_capturing || g_micIdx <= MIC_PRE_FRAMES || g_piezoIdx <= PIEZO_PRE_FRAMES) return;
+    if (triggerUs < g_lastTriggerUs ||
+        triggerUs - g_lastTriggerUs < (uint64_t)TRIGGER_COOLDOWN_MS * 1000u) return;
 
-    uint64_t nowUs = esp_timer_get_time();
-    if (nowUs - g_lastTriggerUs < (uint64_t)TRIGGER_COOLDOWN_MS * 1000u) return;
-
-    // Grab a free snapshot buffer (non-blocking; drop the event if both are busy).
+    // 最近已读样本关联到同一个单调时钟；同一对通道共用样本下标。
+    // DMA 读取延迟/外设时钟误差尚须实板标定，包头明确标记估计对齐。
+    const uint64_t mi = noise::estimateIndex(g_micIdx, g_micLastUs, triggerUs, MIC_SAMPLE_RATE);
+    const uint64_t pi = noise::estimateIndex(g_piezoIdx, g_piezoLastUs, triggerUs, PIEZO_SAMPLE_RATE);
+    if (mi < MIC_PRE_FRAMES || pi < PIEZO_PRE_FRAMES) return;
     uint8_t buf = 0;
-    if (xQueueReceive(g_freeBufQueue, &buf, 0) != pdTRUE) return;
+    if (xQueueReceive(g_freeBufQueue, &buf, 0) != pdTRUE) {
+        ++g_captureDropped;
+        g_lastTriggerUs = triggerUs;
+        return;
+    }
+    g_micWindow.arm(mi, MIC_PRE_FRAMES, MIC_FRAMES_WINDOW - MIC_PRE_FRAMES);
+    g_piezoWindow.arm(pi, PIEZO_PRE_FRAMES, PIEZO_FRAMES_WINDOW - PIEZO_PRE_FRAMES);
+    g_lastTriggerUs = triggerUs;
+    g_snapIdx = buf;
+    g_trigSource = source;
+    g_trigStartUs = esp_timer_get_time();
+    g_trigUptimeUs = triggerUs;
+    g_capturing = true;
+    g_pendingSource = source;
+}
 
-    g_lastTriggerUs = nowUs;
-    g_snapIdx       = buf;
-    g_trigSource    = source;
-    g_trigMicIdx    = g_micIdx;     // anchors: pre = [idx-PRE, idx), post = [idx, ...)
-    g_trigPiezoIdx  = g_piezoIdx;
-    g_trigStartUs   = nowUs;
-    g_trigUptimeUs  = nowUs;
-    g_capturing     = true;
-
-    g_pendingSource = source;       // tell the uploader to light the LED
+static void discardCapture() {
+    if (g_capturing) {
+        xQueueSend(g_freeBufQueue, &g_snapIdx, 0);
+        g_capturing = false;
+        ++g_captureDropped;
+        g_pendingSource = 0;
+    }
 }
 
 static void finalizeSnapshot() {
-    const uint32_t mStart = (g_trigMicIdx - MIC_PRE_FRAMES) % MIC_FRAMES_WINDOW;
-    for (uint32_t i = 0; i < MIC_FRAMES_WINDOW; i++) {
-        uint32_t s = (mStart + i) % MIC_FRAMES_WINDOW;
-        g_micSnap[g_snapIdx][2 * i]     = g_micRing[2 * s];
-        g_micSnap[g_snapIdx][2 * i + 1] = g_micRing[2 * s + 1];
+    if (g_micWindow.overwritten(g_micIdx, MIC_RING_FRAMES) ||
+        g_piezoWindow.overwritten(g_piezoIdx, PIEZO_RING_FRAMES)) {
+        discardCapture();
+        return;
     }
-
-    const uint32_t pStart = (g_trigPiezoIdx - PIEZO_PRE_FRAMES) % PIEZO_FRAMES_WINDOW;
-    for (uint32_t i = 0; i < PIEZO_FRAMES_WINDOW; i++) {
-        uint32_t s = (pStart + i) % PIEZO_FRAMES_WINDOW;
-        g_piezoSnap[g_snapIdx][2 * i]     = g_piezoRing[2 * s];
-        g_piezoSnap[g_snapIdx][2 * i + 1] = g_piezoRing[2 * s + 1];
-    }
-
-    TriggerEvent evt;
-    evt.source       = g_trigSource;
-    evt.bufIndex     = g_snapIdx;
-    evt.micSamples   = MIC_FRAMES_WINDOW;
+    noise::copyWindow(g_micSnap[g_snapIdx], g_micRing, MIC_RING_FRAMES,
+                      g_micWindow.start, MIC_FRAMES_WINDOW);
+    noise::copyWindow(g_piezoSnap[g_snapIdx], g_piezoRing, PIEZO_RING_FRAMES,
+                      g_piezoWindow.start, PIEZO_FRAMES_WINDOW);
+    TriggerEvent evt = {};
+    evt.source = g_trigSource;
+    evt.bufIndex = g_snapIdx;
+    evt.micSamples = MIC_FRAMES_WINDOW;
     evt.piezoSamples = PIEZO_FRAMES_WINDOW;
     evt.trigUptimeUs = g_trigUptimeUs;
-    xQueueSend(g_evtQueue, &evt, portMAX_DELAY);
+    evt.sequence = ++g_eventSequence;
+    if (xQueueSend(g_evtQueue, &evt, 0) != pdTRUE) discardCapture();
+    g_capturing = false;
+}
+
+static void restartAcquisition() {
+    discardCapture();
+    ESP_ERROR_CHECK(i2s_stop(I2S_NUM_0));
+    ESP_ERROR_CHECK(adc_digi_stop());
+    // 清掉溢出之前排队的数据，不能把缺口两侧拼为连续采样。
+    uint8_t scratch[2048];
+    size_t micBytes = 0;
+    uint32_t adcBytes = 0;
+    do { i2s_read(I2S_NUM_0, scratch, sizeof(scratch), &micBytes, 0); } while (micBytes);
+    do { adc_digi_read_bytes(scratch, sizeof(scratch), &adcBytes, 0); } while (adcBytes);
+    xQueueReset(g_i2sEvents);
+    g_adcDecoder = {};
+    g_micIdx = g_piezoIdx = 0;
+    g_micLastUs = g_piezoLastUs = 0;
+    for (auto &floor : g_micFloor) floor = {};
+    for (auto &floor : g_piezoFloor) floor = {};
+    ESP_ERROR_CHECK(i2s_start(I2S_NUM_0));
+    ESP_ERROR_CHECK(adc_digi_start());
+    ++g_dmaResets;
+    Serial.printf("Acquisition reset=%u dropped=%u; warming up\n", g_dmaResets, g_captureDropped);
 }
 
 // -----------------------------------------------------------------------------
@@ -282,117 +320,97 @@ static void calibPrint() {
 // -----------------------------------------------------------------------------
 static void acquisitionTask(void *arg) {
     (void)arg;
-
-    // Small chunk buffers in internal RAM (DMA-safe, no PSRAM cache concerns).
     static int32_t micChunk[MIC_CHUNK_FRAMES * MIC_CHANNELS];
     static uint32_t adcChunk[ADC_CHUNK_BYTES / sizeof(uint32_t)];
-
+    uint64_t lastStatsUs = 0;
     for (;;) {
-        // ---- MIC (I2S0) ----
+        bool received = false;
+        bool fault = false;
+        i2s_event_t i2sEvent;
+        while (xQueueReceive(g_i2sEvents, &i2sEvent, 0) == pdTRUE) {
+            if (i2sEvent.type == I2S_EVENT_RX_Q_OVF || i2sEvent.type == I2S_EVENT_DMA_ERROR) fault = true;
+        }
+        if (fault) { restartAcquisition(); continue; }
+
         size_t bytesRead = 0;
-        if (i2s_read(I2S_NUM_0, micChunk, sizeof(micChunk), &bytesRead,
-                     pdMS_TO_TICKS(100)) == ESP_OK && bytesRead > 0) {
-            uint32_t frames = bytesRead / (MIC_CHANNELS * sizeof(int32_t));
+        const esp_err_t micResult = i2s_read(I2S_NUM_0, micChunk, sizeof(micChunk), &bytesRead, 0);
+        if (micResult != ESP_OK && micResult != ESP_ERR_TIMEOUT) fault = true;
+        if (bytesRead % (MIC_CHANNELS * sizeof(int32_t))) fault = true;
+        if (!fault && bytesRead > 0) {
+            received = true;
+            const uint32_t frames = bytesRead / (MIC_CHANNELS * sizeof(int32_t));
+            const uint64_t endUs = esp_timer_get_time();
             for (uint32_t i = 0; i < frames; i++) {
-                // I2S_CHANNEL_FMT_RIGHT_LEFT -> [RIGHT, LEFT] per frame.
-                // INMP441 L/R: GND = LEFT (top), VDD = RIGHT (bottom).
-                int32_t rawRight = micChunk[2 * i];        // bottom
-                int32_t rawLeft  = micChunk[2 * i + 1];    // top
-                int16_t top      = (int16_t)(rawLeft  >> 16); // 24-bit left-justified
-                int16_t bottom   = (int16_t)(rawRight >> 16);
-
-                uint32_t idx = (g_micIdx % MIC_FRAMES_WINDOW) * 2;
-                g_micRing[idx]     = top;
+                const int16_t top = micChunk[2 * i + MIC_SWAP_CHANNELS] >> 16;
+                const int16_t bottom = micChunk[2 * i + (1 - MIC_SWAP_CHANNELS)] >> 16;
+                const uint32_t idx = (g_micIdx % MIC_RING_FRAMES) * 2;
+                g_micRing[idx] = top;
                 g_micRing[idx + 1] = bottom;
-                g_micIdx++;
-
-                uint32_t aTop = (uint32_t)(top < 0 ? -top : top);
-                uint32_t aBot = (uint32_t)(bottom < 0 ? -bottom : bottom);
-                g_micFloor[0] = emaToward(g_micFloor[0], aTop);
-                g_micFloor[1] = emaToward(g_micFloor[1], aBot);
-
-                if (g_calibrating) {
-                    calibAccum(0, top);
-                    calibAccum(1, bottom);
-                }
-
-                if (!g_capturing) {
-                    if (aTop > g_micFloor[0] + MIC_TRIGGER_MARGIN && aTop >= MIC_MIN_AMPLITUDE)
-                        attemptTrigger(TRIGGER_MIC_TOP);
-                    else if (aBot > g_micFloor[1] + MIC_TRIGGER_MARGIN && aBot >= MIC_MIN_AMPLITUDE)
-                        attemptTrigger(TRIGGER_MIC_BOTTOM);
-                }
+                ++g_micIdx;
+                g_micLastUs = endUs - (uint64_t)(frames - i - 1) * 1000000 / MIC_SAMPLE_RATE;
+                const uint32_t aTop = abs((int)top), aBot = abs((int)bottom);
+                const uint32_t floorTop = g_micFloor[0].update(aTop);
+                const uint32_t floorBottom = g_micFloor[1].update(aBot);
+                if (g_calibrating) { calibAccum(0, top); calibAccum(1, bottom); }
+                if (aTop > floorTop + MIC_TRIGGER_MARGIN && aTop >= MIC_MIN_AMPLITUDE)
+                    attemptTrigger(TRIGGER_MIC_TOP, g_micLastUs);
+                else if (aBot > floorBottom + MIC_TRIGGER_MARGIN && aBot >= MIC_MIN_AMPLITUDE)
+                    attemptTrigger(TRIGGER_MIC_BOTTOM, g_micLastUs);
             }
         }
 
-        // ---- PIEZO (ADC1 continuous DMA) ----
         uint32_t adcBytes = 0;
-        if (adc_digi_read_bytes((uint8_t *)adcChunk, ADC_CHUNK_BYTES, &adcBytes,
-                                50) == ESP_OK && adcBytes > 0) {
-            uint32_t words = adcBytes / sizeof(uint32_t);
-            for (uint32_t i = 0; i + 1 < words; i += 2) {
-                // 12-bit format: data[11:0], channel[15:12]. Order matches the
-                // configured pattern [ceiling, floor], but demux by tag for safety.
-                uint16_t w0 = (uint16_t)adcChunk[i];
-                uint16_t w1 = (uint16_t)adcChunk[i + 1];
-                uint8_t  c0 = (w0 >> 12) & 0x0F;
-                int16_t ceiling = (c0 == PIEZO_CEILING_ADC_CH) ? (int16_t)(w0 & 0x0FFF)
-                                                               : (int16_t)(w1 & 0x0FFF);
-                int16_t floor   = (c0 == PIEZO_FLOOR_ADC_CH)   ? (int16_t)(w0 & 0x0FFF)
-                                                               : (int16_t)(w1 & 0x0FFF);
-
-                uint32_t idx = (g_piezoIdx % PIEZO_FRAMES_WINDOW) * 2;
-                g_piezoRing[idx]     = ceiling;
+        const esp_err_t adcResult = adc_digi_read_bytes((uint8_t *)adcChunk, sizeof(adcChunk), &adcBytes, 0);
+        if (adcResult != ESP_OK && adcResult != ESP_ERR_TIMEOUT) fault = true;
+        if (adcBytes % sizeof(uint32_t)) fault = true;
+        if (!fault && adcBytes > 0) {
+            received = true;
+            const uint32_t words = adcBytes / sizeof(uint32_t);
+            const uint64_t endUs = esp_timer_get_time();
+            for (uint32_t i = 0; i < words; i++) {
+                int16_t ceiling, floor;
+                const auto result = g_adcDecoder.push(adcChunk[i], ceiling, floor);
+                if (result == noise::AdcPairDecoder::invalid) { fault = true; break; }
+                if (result != noise::AdcPairDecoder::complete) continue;
+                const uint32_t idx = (g_piezoIdx % PIEZO_RING_FRAMES) * 2;
+                g_piezoRing[idx] = ceiling;
                 g_piezoRing[idx + 1] = floor;
-                g_piezoIdx++;
-
-                g_piezoFloor[0] = emaToward(g_piezoFloor[0], (uint32_t)ceiling);
-                g_piezoFloor[1] = emaToward(g_piezoFloor[1], (uint32_t)floor);
-
-                int32_t devC = (int32_t)ceiling - (int32_t)g_piezoFloor[0];
-                int32_t devF = (int32_t)floor   - (int32_t)g_piezoFloor[1];
-                uint32_t aC = (uint32_t)(devC < 0 ? -devC : devC);
-                uint32_t aF = (uint32_t)(devF < 0 ? -devF : devF);
-
-                if (g_calibrating) {
-                    calibAccum(2, devC);
-                    calibAccum(3, devF);
-                }
-
-                if (!g_capturing) {
-                    if (aC > PIEZO_TRIGGER_MARGIN && aC >= PIEZO_MIN_AMPLITUDE)
-                        attemptTrigger(TRIGGER_PIEZO_CEILING);
-                    else if (aF > PIEZO_TRIGGER_MARGIN && aF >= PIEZO_MIN_AMPLITUDE)
-                        attemptTrigger(TRIGGER_PIEZO_FLOOR);
-                }
+                ++g_piezoIdx;
+                g_piezoLastUs = endUs - (uint64_t)(words - i - 1) * 1000000 / (PIEZO_SAMPLE_RATE * 2);
+                const int32_t devC = ceiling - (int32_t)g_piezoFloor[0].update(ceiling);
+                const int32_t devF = floor - (int32_t)g_piezoFloor[1].update(floor);
+                const uint32_t aC = abs(devC), aF = abs(devF);
+                if (g_calibrating) { calibAccum(2, devC); calibAccum(3, devF); }
+                if (aC > PIEZO_TRIGGER_MARGIN && aC >= PIEZO_MIN_AMPLITUDE)
+                    attemptTrigger(TRIGGER_PIEZO_CEILING, g_piezoLastUs);
+                else if (aF > PIEZO_TRIGGER_MARGIN && aF >= PIEZO_MIN_AMPLITUDE)
+                    attemptTrigger(TRIGGER_PIEZO_FLOOR, g_piezoLastUs);
             }
         }
+        if (fault) { restartAcquisition(); continue; }
 
-        // ---- Manual trigger ----
-        if (g_manualTrigger) {
-            g_manualTrigger = false;
-            attemptTrigger(TRIGGER_MANUAL);
-        }
-
-        // ---- Calibration window management ----
-        if (g_calibRequested && !g_calibrating) {
-            g_calibRequested = false;
+        if (g_manualTrigger.exchange(false)) attemptTrigger(TRIGGER_MANUAL, esp_timer_get_time());
+        if (g_calibRequested.exchange(false) && !g_calibrating) {
             calibReset();
             g_calibrating = true;
             g_calibStartUs = esp_timer_get_time();
             Serial.println("Calibration started (10s)...");
         }
-        if (g_calibrating && (esp_timer_get_time() - g_calibStartUs) >= 10000000ULL) {
+        if (g_calibrating && esp_timer_get_time() - g_calibStartUs >= 10000000ULL) {
             g_calibrating = false;
             calibPrint();
         }
-
-        // ---- Finalize a completed snapshot window ----
-        if (g_capturing && (esp_timer_get_time() - g_trigStartUs) >=
-                               (uint64_t)POST_TRIGGER_MS * 1000u) {
-            finalizeSnapshot();
-            g_capturing = false;
+        if (g_capturing) {
+            if (g_micWindow.ready(g_micIdx) && g_piezoWindow.ready(g_piezoIdx)) finalizeSnapshot();
+            else if (esp_timer_get_time() - g_trigStartUs > 4000000ULL) restartAcquisition();
         }
+        if (esp_timer_get_time() - lastStatsUs >= 60000000ULL) {
+            lastStatsUs = esp_timer_get_time();
+            Serial.printf("Samples mic=%llu piezo=%llu dma_resets=%u dropped=%u\n",
+                          (unsigned long long)g_micIdx, (unsigned long long)g_piezoIdx,
+                          g_dmaResets, g_captureDropped);
+        }
+        if (!received) vTaskDelay(1);
     }
 }
 
@@ -426,7 +444,7 @@ static bool syncTime() {
     return false;
 }
 
-static void postEvent(const TriggerEvent &evt) {
+static bool postEvent(const TriggerEvent &evt) {
     NL01Header hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic[0] = 'N';
@@ -434,7 +452,7 @@ static void postEvent(const TriggerEvent &evt) {
     hdr.magic[2] = '0';
     hdr.magic[3] = '1';
     hdr.version  = 1;
-    hdr.flags    = FLAG_MIC_VALID | FLAG_PIEZO_VALID;
+    hdr.flags    = FLAG_MIC_VALID | FLAG_PIEZO_VALID | FLAG_ALIGNMENT_ESTIMATED;
     if (g_timeSynced) {
         hdr.timestamp_ms = (uint64_t)(g_syncEpochMs +
                             ((int64_t)evt.trigUptimeUs - g_syncUptimeUs) / 1000);
@@ -458,16 +476,29 @@ static void postEvent(const TriggerEvent &evt) {
     memcpy(g_packetBuf + sizeof(hdr), g_micSnap[evt.bufIndex], micBytes);
     memcpy(g_packetBuf + sizeof(hdr) + micBytes, g_piezoSnap[evt.bufIndex], piezoBytes);
 
-    WiFiClient client;
-    HTTPClient http;
-    http.setTimeout(10000);
-    http.begin(client, SERVER_INGEST_URL);
-    http.addHeader("Content-Type", "application/octet-stream");
-    int code = http.POST(g_packetBuf, total);
-    http.end();
-
-    Serial.printf("POST src=%u bytes=%u -> HTTP %d\n",
-                  (unsigned)evt.source, (unsigned)total, code);
+    char key[80];
+    snprintf(key, sizeof(key), "%llx-%08lx-%lu", (unsigned long long)ESP.getEfuseMac(),
+             (unsigned long)g_bootNonce, (unsigned long)evt.sequence);
+    for (unsigned attempt = 0; attempt < UPLOAD_MAX_ATTEMPTS; ++attempt) {
+        if (ensureWiFi()) {
+            WiFiClient client;
+            HTTPClient http;
+            http.setConnectTimeout(5000);
+            http.setTimeout(10000);
+            http.begin(client, SERVER_INGEST_URL);
+            http.addHeader("Content-Type", "application/octet-stream");
+            http.addHeader("Idempotency-Key", key);
+            const int code = http.POST(g_packetBuf, total);
+            http.end();
+            Serial.printf("POST seq=%lu attempt=%u bytes=%u -> HTTP %d\n",
+                          (unsigned long)evt.sequence, attempt + 1, (unsigned)total, code);
+            if (code >= 200 && code < 300) return true;
+            // 参数错误重试无效；超时、限流和服务端错误允许有限重试。
+            if (code >= 400 && code < 500 && code != 408 && code != 429) return false;
+        }
+        if (attempt + 1 < UPLOAD_MAX_ATTEMPTS) delay(1000u << attempt);
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------
@@ -513,8 +544,12 @@ static void uploaderTask(void *arg) {
         TriggerEvent evt;
         if (xQueueReceive(g_evtQueue, &evt, pdMS_TO_TICKS(20)) == pdTRUE) {
             setLed(255, 255, 0);               // yellow = uploading
-            ensureWiFi();
-            postEvent(evt);
+            const bool uploaded = postEvent(evt);
+            if (!uploaded) {
+                Serial.printf("UPLOAD DROPPED seq=%lu after retries\n", (unsigned long)evt.sequence);
+                setLed(255, 0, 255);
+                delay(500);
+            }
             xQueueSend(g_freeBufQueue, &evt.bufIndex, portMAX_DELAY);
             g_pendingSource = 0;
             ledSource = 0;
@@ -551,8 +586,8 @@ void setup() {
     }
     Serial.printf("PSRAM size: %u bytes\n", (unsigned)ESP.getPsramSize());
 
-    g_micRing = (int16_t *)ps_malloc(MIC_FRAMES_WINDOW * MIC_CHANNELS * sizeof(int16_t));
-    g_piezoRing = (int16_t *)ps_malloc(PIEZO_FRAMES_WINDOW * PIEZO_CHANNELS * sizeof(int16_t));
+    g_micRing = (int16_t *)ps_malloc(MIC_RING_FRAMES * MIC_CHANNELS * sizeof(int16_t));
+    g_piezoRing = (int16_t *)ps_malloc(PIEZO_RING_FRAMES * PIEZO_CHANNELS * sizeof(int16_t));
     for (uint8_t i = 0; i < SNAPSHOT_BUFFERS; i++) {
         g_micSnap[i] = (int16_t *)ps_malloc(MIC_FRAMES_WINDOW * MIC_CHANNELS * sizeof(int16_t));
         g_piezoSnap[i] = (int16_t *)ps_malloc(PIEZO_FRAMES_WINDOW * PIEZO_CHANNELS * sizeof(int16_t));
@@ -568,18 +603,20 @@ void setup() {
     Serial.printf("Buffers allocated in PSRAM (window %u/%u frames)\n",
                   (unsigned)MIC_FRAMES_WINDOW, (unsigned)PIEZO_FRAMES_WINDOW);
 
+    g_bootNonce = esp_random();
     initI2S();
     initADC();
 
     g_evtQueue     = xQueueCreate(SNAPSHOT_BUFFERS, sizeof(TriggerEvent));
     g_freeBufQueue = xQueueCreate(SNAPSHOT_BUFFERS, sizeof(uint8_t));
+    if (!g_evtQueue || !g_freeBufQueue) fatal("Queue allocation failed");
     for (uint8_t i = 0; i < SNAPSHOT_BUFFERS; i++) {
         xQueueSend(g_freeBufQueue, &i, 0);
     }
 
     // Core 1 = acquisition, Core 0 = uploader.
-    xTaskCreatePinnedToCore(acquisitionTask, "acq", 8192, nullptr, 5, nullptr, 1);
-    xTaskCreatePinnedToCore(uploaderTask,    "upl", 8192, nullptr, 4, nullptr, 0);
+    if (xTaskCreatePinnedToCore(acquisitionTask, "acq", 8192, nullptr, 5, nullptr, 1) != pdPASS) fatal("acq task failed");
+    if (xTaskCreatePinnedToCore(uploaderTask, "upl", 8192, nullptr, 4, nullptr, 0) != pdPASS) fatal("uploader task failed");
 
     Serial.println("Ready. Commands: t=manual trigger, c=10s calibration");
 }

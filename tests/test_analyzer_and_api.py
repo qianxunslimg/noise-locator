@@ -148,7 +148,7 @@ def _fractional_delay(x, fs, delay_samples):
 def _gcc_lag(x, y, fs):
     cc, lags = gcc_phat(x, y, fs=fs)
     pk = int(np.argmax(np.abs(cc)))
-    return float(lags[pk]) + parabolic_interp(cc, pk)
+    return float(lags[pk]) - parabolic_interp(cc, pk)
 
 
 @pytest.mark.parametrize("true_delay", [0, 5, 24, 37, 112])

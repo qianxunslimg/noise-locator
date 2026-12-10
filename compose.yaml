@@ -1,0 +1,49 @@
+name: noise-locator
+services:
+  app:
+    build:
+      context: .
+      target: runtime
+    ports:
+      - "${NOISE_LOCATOR_BIND:-127.0.0.1}:${NOISE_LOCATOR_PORT:-8765}:8765"
+    volumes:
+      - events:/data
+    environment:
+      NOISE_LOCATOR_MAX_EVENTS: "${NOISE_LOCATOR_MAX_EVENTS:-0}"
+    restart: unless-stopped
+    init: true
+
+  dev:
+    profiles: [dev]
+    build:
+      context: .
+      target: development
+    command: [python, -m, uvicorn, server.app:app, --host, 0.0.0.0, --port, "8765", --reload, --reload-dir, /app/server]
+    ports:
+      - "127.0.0.1:${NOISE_LOCATOR_DEV_PORT:-8766}:8765"
+      - "127.0.0.1:${NOISE_LOCATOR_DEBUG_PORT:-5678}:5678"
+    volumes:
+      - ./server:/app/server:ro
+      - dev-events:/data
+    init: true
+
+  test:
+    profiles: [test]
+    build:
+      context: .
+      target: development
+    command: [python, -m, pytest, -q, -p, "no:cacheprovider"]
+    volumes:
+      - ./server:/app/server:ro
+      - ./tests:/app/tests:ro
+      - ./scripts:/app/scripts:ro
+      - ./firmware/include:/app/firmware/include:ro
+    environment:
+      NOISE_LOCATOR_DATA_DIR: /tmp/noise-locator-test
+    healthcheck:
+      disable: true
+    init: true
+
+volumes:
+  events:
+  dev-events:

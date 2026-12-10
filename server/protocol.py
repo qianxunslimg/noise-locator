@@ -6,7 +6,7 @@ Header layout::
 
     magic           4s  b'NL01'
     version         H   1
-    flags           H   bit0=mic_valid, bit1=piezo_valid, bit2=simulated
+    flags           H   bit0=mic_valid, bit1=piezo_valid, bit2=simulated, bit3=alignment_estimated
     timestamp_ms    Q
     mic_sample_rate I   default 48000
     mic_samples     I   stereo frames
@@ -36,6 +36,7 @@ VERSION = 1
 FLAG_MIC_VALID = 0x01
 FLAG_PIEZO_VALID = 0x02
 FLAG_SIMULATED = 0x04
+FLAG_ALIGNMENT_ESTIMATED = 0x08
 
 # trigger sources
 TRIGGER_PIEZO_CEILING = 1
@@ -146,6 +147,8 @@ def _validate_header(header: NL01Header) -> None:
         raise ValueError(f"invalid magic: {header.magic!r}")
     if header.version != VERSION:
         raise ValueError(f"unsupported version: {header.version}")
+    if not 0 <= header.timestamp_ms <= 2**63 - 1:
+        raise ValueError("timestamp_ms must fit a non-negative signed 64-bit integer")
     if header.reserved != b"\x00" * 7:
         raise ValueError("reserved bytes must be zero")
     if not 1 <= header.mic_sample_rate <= _MAX_SANE_SAMPLE_RATE:
@@ -196,8 +199,8 @@ def encode_event(event: NL01Event) -> bytes:
 
     body = b"".join(
         (
-            mic.tobytes(order="C"),
-            piezo.tobytes(order="C"),
+            mic.astype("<i2", copy=False).tobytes(order="C"),
+            piezo.astype("<i2", copy=False).tobytes(order="C"),
         )
     )
     return packed + body

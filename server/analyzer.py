@@ -20,7 +20,8 @@ from typing import Optional
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
-from .protocol import NL01Event
+from .protocol import NL01Event, FLAG_ALIGNMENT_ESTIMATED
+from .calibration import DEFAULT_CALIBRATION, validate_calibration
 
 SPEED_OF_SOUND = 343.0  # m/s (air)
 SPEED_OF_CONCRETE = 3500.0  # m/s (structure-borne)
@@ -40,12 +41,7 @@ _CLASS_LABELS = {
     UNCERTAIN: "不确定",
 }
 
-DEFAULT_CALIBRATION = {
-    "piezo_ceiling_gain": 1.0,
-    "piezo_floor_gain": 1.0,
-    "mic_top_gain": 1.0,
-    "mic_bottom_gain": 1.0,
-}
+ANALYSIS_VERSION = "2.0"
 
 
 # --------------------------------------------------------------------------
@@ -82,20 +78,18 @@ def robust_noise_stats(x: np.ndarray, n_pre: int) -> tuple[float, float]:
     return baseline, sigma
 
 
-def detect_onset(x: np.ndarray, n_pre: int, k: float = 6.0) -> Optional[int]:
-    """First sample >= n_pre whose deviation exceeds baseline + k*sigma (robust).
-
-    Returns the absolute sample index, or None if no onset is found.
-    """
-    baseline, sigma = robust_noise_stats(x, n_pre)
-    threshold = baseline + k * sigma
-    if n_pre >= len(x):
+def detect_onset(x: np.ndarray, n_pre: int, k: float = 6.0, lookback: int = 0) -> Optional[int]:
+    """从预触发位置向前 lookback 个样本搜索超过 k*sigma 的起跳候选。"""
+    start = max(0, n_pre - lookback)
+    baseline, sigma = robust_noise_stats(x, max(1, start))
+    threshold = k * sigma
+    if start >= len(x):
         return None
-    dev = np.abs(x[n_pre:] - baseline)
+    dev = np.abs(x[start:] - baseline)
     hits = dev > threshold
     if not hits.any():
         return None
-    return n_pre + int(np.argmax(hits))
+    return start + int(np.argmax(hits))
 
 
 def gcc_phat(
@@ -173,7 +167,8 @@ def analyze_piezo(ceiling: np.ndarray, floor: np.ndarray, fs: int, pre_trigger_m
         rms = float(np.sqrt(np.mean(x ** 2)))
         baseline, sigma = robust_noise_stats(x, n_pre)
         snr_db = 20.0 * math.log10(max_abs / sigma + _EPS) if max_abs > 0 else -60.0
-        onset = detect_onset(x, n_pre)
+        # 触发阈值通常晚于首达波；向前搜索 10ms，噪声基线避开这段窗口。
+        onset = detect_onset(x, n_pre, lookback=min(n_pre // 2, int(fs * 0.01)))
         onset_ms = onset / fs * 1000.0 if onset is not None else None
         return {
             "peak_to_peak": p2p,
@@ -194,7 +189,7 @@ def analyze_piezo(ceiling: np.ndarray, floor: np.ndarray, fs: int, pre_trigger_m
     if c["onset_ms"] is not None and f["onset_ms"] is not None:
         dt_ms = f["onset_ms"] - c["onset_ms"]  # positive => ceiling arrived first => upstairs
 
-    active = bool(c["snr_db"] >= 15.0 and f["snr_db"] >= 15.0)
+    active = bool(dt_ms is not None and c["snr_db"] >= 15.0 and f["snr_db"] >= 15.0)
 
     return {
         "ceiling": c,
@@ -228,7 +223,8 @@ def analyze_mic(top: np.ndarray, bottom: np.ndarray, fs: int, spacing_mm: int) -
     peak_idx = int(np.argmax(masked))
 
     delta = parabolic_interp(cc, peak_idx)
-    lag = float(lags[peak_idx]) + delta
+    # lags 随数组下标递减，插值的下标偏移需要取反。
+    lag = float(np.clip(float(lags[peak_idx]) - delta, -max_lag_samples, max_lag_samples))
     dt_s = lag / fs
     dt_ms = dt_s * 1000.0
 
@@ -249,7 +245,7 @@ def analyze_mic(top: np.ndarray, bottom: np.ndarray, fs: int, spacing_mm: int) -
         "dt_ms": dt_ms,
         "elevation_deg": elevation_deg,
         "gcc_confidence": gcc_confidence,
-        "psr": psr,
+        "psr": psr if math.isfinite(psr) else None,
         "active": active,
     }
 
@@ -269,8 +265,8 @@ def fuse(piezo: dict, mic: dict, piezo_spacing_mm: int, mic_spacing_mm: int) -> 
     p_lat = np.clip(p_dt / piezo_max_dt_ms, -1.0, 1.0) if p_dt is not None else 0.0
     m_lat = np.clip(m_dt / mic_max_dt_ms, -1.0, 1.0) if m_dt is not None else 0.0
 
-    p_active = piezo["active"]
-    m_active = mic["active"]
+    p_active = bool(piezo["active"] and p_dt is not None)
+    m_active = bool(mic["active"] and m_dt is not None)
 
     P_DT_DEADBAND = 0.10  # ms
     M_DT_DEADBAND = 0.05  # ms
@@ -304,6 +300,16 @@ def fuse(piezo: dict, mic: dict, piezo_spacing_mm: int, mic_spacing_mm: int) -> 
     score = (w_p * p_lat + w_m * m_lat) / (w_p + w_m)
 
     agree = p_sign is not None and m_sign is not None and p_sign == m_sign
+
+    # 相反方向是矛盾证据，不能通过加权抵消变成「同层」。
+    if p_active and m_active and p_sign != m_sign:
+        return {
+            "classification": UNCERTAIN,
+            "label": _CLASS_LABELS[UNCERTAIN],
+            "confidence": 30.0,
+            "reason": "压电与麦克风方向判断不一致，请检查安装、混响或多个声源",
+            "lat": lat,
+        }
 
     LAT_STRONG = 0.30
     LAT_WEAK = 0.12
@@ -351,7 +357,7 @@ def _build_reason(cls, p_active, m_active, p_sign, m_sign, agree, p_dt, m_dt) ->
             return "信号较弱，无法可靠定位"
         return "到达时间差处于模糊区间，无法确定方向"
     if cls == SAME_FLOOR:
-        return "上下传感器到达时间与能量接近，判断为同层/隔壁声源"
+        return "有效传感器的上下到达时间接近，提示同层方向；不能确定具体房间"
     side = "楼上" if cls == UPSTAIRS else "楼下"
     if p_active and m_active and agree:
         return f"压电与麦克风方向一致，判定为{side}噪声"
@@ -365,11 +371,22 @@ def _build_reason(cls, p_active, m_active, p_sign, m_sign, agree, p_dt, m_dt) ->
 # --------------------------------------------------------------------------
 def analyze_event(event: NL01Event, calibration: Optional[dict] = None) -> dict:
     """Run the full pipeline and return a JSON-serialisable analysis dict."""
-    cal = dict(DEFAULT_CALIBRATION)
-    if calibration:
-        cal.update(calibration)
+    cal = validate_calibration(calibration or {})
 
     header = event.header
+    # 协议能解码不代表采样足以完成滤波和定位；在 DSP 前验证分析契约。
+    for name, data, fs in (("mic", event.mic_data, header.mic_sample_rate),
+                           ("piezo", event.piezo_data, header.piezo_sample_rate)):
+        if data.ndim != 2 or data.shape[1] != 2 or len(data) < 32:
+            raise ValueError(f"{name} requires at least 32 dual-channel samples")
+        if len(data) / fs > 10:
+            raise ValueError(f"{name} duration must not exceed 10 seconds")
+        if header.pre_trigger_ms < 0 or header.pre_trigger_ms * fs / 1000 >= len(data):
+            raise ValueError(f"pre_trigger_ms exceeds {name} recording")
+    if header.mic_sample_rate <= 8000:
+        raise ValueError("mic_sample_rate must exceed 8000 Hz for the 150-4000 Hz filter")
+    mic_spacing = cal["mic_spacing_mm"] or header.mic_spacing_mm
+    piezo_spacing = cal["piezo_spacing_mm"] or header.piezo_spacing_mm
 
     piezo_c = remove_dc(event.piezo_ceiling) * float(cal.get("piezo_ceiling_gain", 1.0))
     piezo_f = remove_dc(event.piezo_floor) * float(cal.get("piezo_floor_gain", 1.0))
@@ -379,9 +396,9 @@ def analyze_event(event: NL01Event, calibration: Optional[dict] = None) -> dict:
     piezo = analyze_piezo(
         piezo_c, piezo_f, header.piezo_sample_rate, header.pre_trigger_ms
     )
-    mic = analyze_mic(mic_t, mic_b, header.mic_sample_rate, header.mic_spacing_mm)
+    mic = analyze_mic(mic_t, mic_b, header.mic_sample_rate, mic_spacing)
 
-    decision = fuse(piezo, mic, header.piezo_spacing_mm, header.mic_spacing_mm)
+    decision = fuse(piezo, mic, piezo_spacing, mic_spacing)
 
     # reference onset (ms from buffer start)
     onset_ms = header.pre_trigger_ms
@@ -392,17 +409,21 @@ def analyze_event(event: NL01Event, calibration: Optional[dict] = None) -> dict:
         onset_ms = float(header.pre_trigger_ms)
 
     return {
+        "analysis_version": ANALYSIS_VERSION,
+        "confidence_kind": "heuristic_score",
+        "calibration": cal,
         "timestamp_ms": header.timestamp_ms,
         "sample_rates": {
             "mic": header.mic_sample_rate,
             "piezo": header.piezo_sample_rate,
         },
         "spacing_mm": {
-            "mic": header.mic_spacing_mm,
-            "piezo": header.piezo_spacing_mm,
+            "mic": mic_spacing,
+            "piezo": piezo_spacing,
         },
         "pre_trigger_ms": header.pre_trigger_ms,
-        "flags": {"simulated": header.simulated},
+        "flags": {"simulated": header.simulated,
+                  "alignment_estimated": bool(header.flags & FLAG_ALIGNMENT_ESTIMATED)},
         "piezo": piezo,
         "mic": mic,
         "decision": decision,
@@ -439,11 +460,13 @@ def _minmax_decimate(t: np.ndarray, x: np.ndarray, max_points: int) -> tuple[np.
 def _minmax_decimate_pair(
     t: np.ndarray, x1: np.ndarray, x2: np.ndarray, max_points: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Bin-aligned min/max decimation for a pair of channels sharing time axis ``t``."""
+    """保留两通道极值的真实下标，共用这些下标取值，最多每桶四个点。"""
     n = len(t)
     if n <= max_points:
         return t, x1, x2
-    n_bins = max(1, max_points // 2)
+    if max_points < 4:
+        raise ValueError("max_points must be at least 4")
+    n_bins = max(1, max_points // 4)
     edges = np.linspace(0, n, n_bins + 1).astype(int)
     t_out = []
     x1_out = []
@@ -454,12 +477,12 @@ def _minmax_decimate_pair(
             continue
         s1 = x1[a:b]
         s2 = x2[a:b]
-        t_out.append(float(t[a]))
-        x1_out.append(float(np.min(s1)))
-        x2_out.append(float(np.min(s2)))
-        t_out.append(float(t[b - 1]))
-        x1_out.append(float(np.max(s1)))
-        x2_out.append(float(np.max(s2)))
+        indices = sorted({a + int(np.argmin(s1)), a + int(np.argmax(s1)),
+                          a + int(np.argmin(s2)), a + int(np.argmax(s2))})
+        for index in indices:
+            t_out.append(float(t[index]))
+            x1_out.append(float(x1[index]))
+            x2_out.append(float(x2[index]))
     if not t_out:
         return t, x1, x2
     return np.asarray(t_out), np.asarray(x1_out), np.asarray(x2_out)
@@ -481,14 +504,20 @@ def extract_waveform_window(
     if onset_ms is None:
         onset_ms = float(header.pre_trigger_ms)
 
+    if not all(math.isfinite(v) for v in (start_ms, end_ms, onset_ms)):
+        raise ValueError("waveform times must be finite")
+    if max_points < 4:
+        raise ValueError("max_points must be at least 4")
     if start_ms >= end_ms:
         raise ValueError("start_ms must be < end_ms")
 
     def _slice(data: np.ndarray, fs: int) -> tuple[np.ndarray, np.ndarray]:
-        a = int(round((onset_ms + start_ms) / 1000.0 * fs))
-        b = int(round((onset_ms + end_ms) / 1000.0 * fs))
-        a = max(0, a)
-        b = min(len(data), b)
+        # 先按记录时长截断，再转样本索引，避免极大但有限的查询值溢出。
+        duration_ms = len(data) / fs * 1000.0
+        a = int(round(min(duration_ms, max(0.0, onset_ms + start_ms)) / 1000.0 * fs))
+        b = int(round(min(duration_ms, max(0.0, onset_ms + end_ms)) / 1000.0 * fs))
+        a = min(len(data), max(0, a))
+        b = min(len(data), max(0, b))
         idx = np.arange(a, b)
         t = (idx / fs * 1000.0) - onset_ms
         return t, data[a:b]
@@ -498,6 +527,7 @@ def extract_waveform_window(
     t_piezo, piezo_c = _slice(event.piezo_data[:, 0].astype(np.float64), header.piezo_sample_rate)
     _, piezo_f = _slice(event.piezo_data[:, 1].astype(np.float64), header.piezo_sample_rate)
 
+    decimated = len(t_mic) > max_points or len(t_piezo) > max_points
     t_mic, mic_top, mic_bottom = _minmax_decimate_pair(t_mic, mic_top, mic_bottom, max_points)
     t_piezo, piezo_c, piezo_f = _minmax_decimate_pair(t_piezo, piezo_c, piezo_f, max_points)
 
@@ -512,6 +542,7 @@ def extract_waveform_window(
         "start_ms": float(start_ms),
         "end_ms": float(end_ms),
         "onset_ms": float(onset_ms),
+        "decimated": decimated,
         "t_mic_ms": t_mic_list,
         "t_piezo_ms": t_piezo_list,
         "mic_top": mic_top_list,
