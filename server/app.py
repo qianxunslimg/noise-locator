@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from . import storage
+from .gpio4 import router as gpio4_router
 from .analyzer import analyze_event, extract_waveform_window
 from .protocol import decode_event
 from .simulator import generate_event, SCENARIOS
@@ -18,6 +19,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 app = FastAPI(title="noise-locator DSP API", version="1.0.0")
+app.include_router(gpio4_router)
 MAX_INGEST_BYTES = 8 * 1024 * 1024
 
 # ensure data directories exist on import

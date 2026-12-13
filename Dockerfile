@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ nodejs \
 COPY requirements-dev.txt /app/
 RUN pip install --no-cache-dir -r requirements-dev.txt
 COPY server/ /app/server/
+COPY desktop/recorder.py /app/desktop/recorder.py
 COPY tests/ /app/tests/
 COPY firmware/include/ /app/firmware/include/
 COPY scripts/ /app/scripts/

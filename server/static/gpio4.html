@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Noise Locator · GPIO4 单路振动</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f6f7;color:#183044;font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+header{background:#192d40;color:white}main,header>div{max-width:860px;margin:auto;padding:20px}
+header>div,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:20px}h2{font-size:16px}p{color:#546979}a{color:inherit}
+section{background:white;border-radius:12px;padding:18px;margin-top:14px}
+strong{font-size:28px;color:#00766d}table{border-collapse:collapse;width:100%;text-align:right;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{padding:8px 3px;border-bottom:1px solid #e2e9ed}th{color:#536c7d}th:first-child,td:first-child{text-align:left}
+canvas{display:block;width:100%;height:190px;margin-top:12px}small{font-weight:400;color:#536c7d}
+@media(max-width:520px){main,header>div{padding:12px}section{padding:12px}table{font-size:12px}}
+</style>
+<header><div><h1>Noise Locator · GPIO4</h1><a href="/">四通道工作台</a></div></header>
+<main><p id="status" role="status">正在读取每秒摘要…</p>
+<section><div class="row"><h2>最近两分钟的峰值</h2><div><small>最新 ADC 峰值　</small><strong id="peak">—</strong></div></div>
+<canvas id="signal" aria-label="最近 120 秒的单路振动峰值，未收到的时间段保持空白"></canvas>
+<p>仅显示振动强度，单路无法区分楼上或楼下。</p></section>
+<section><h2>最近记录</h2>
+<table><thead><tr><th>估计时间</th><th>均值</th><th>峰值</th><th>满量程点数</th></tr></thead>
+<tbody id="records"></tbody></table></section></main>
+<script>
+const $=id=>document.getElementById(id);
+const stamp=ms=>new Date(ms).toLocaleTimeString('zh-CN',{hour12:false});
+let rows=[];
+function chart(){
+  const el=$('signal'),w=el.clientWidth,h=el.clientHeight,dpr=devicePixelRatio||1;
+  el.width=w*dpr;el.height=h*dpr;
+  const c=el.getContext('2d');c.scale(dpr,dpr);
+  const now=Date.now(), points=rows.filter(p=>now-p.time_ms<=120000 && p.time_ms<=now);
+  const top=[500,1000,2000,4095].find(n=>points.every(p=>p.peak<=n));
+  c.font='12px system-ui';c.textAlign='right';
+  for(let i=0;i<=4;i++){
+    let y=12+i*(h-36)/4;
+    c.fillStyle='#536c7d';c.fillText(Math.round(top*(4-i)/4),34,y+4);
+    c.fillStyle='#e2e9ed';c.fillRect(40,y,w-40,1);
+  }
+  c.fillStyle='#00766d';
+  for(const p of points){
+    const x=w-(now-p.time_ms)/120000*(w-40),v=p.peak/top*(h-36);
+    c.fillRect(x-1,h-24-v,Math.max(1,(w-40)/150),v);
+  }
+  c.fillStyle='#536c7d';c.fillText('现在',w,h-4);
+  c.textAlign='left';c.fillText('120 秒前',40,h-4);
+}
+async function refresh(){
+  try{
+    const response=await fetch('/api/gpio4?limit=120',{cache:'no-store'});
+    if(!response.ok)throw Error();
+    rows=(await response.json()).rows;
+    $('peak').textContent=rows[0]?.peak??'—';
+    $('status').textContent=rows.length?'最新采样约在 '+stamp(rows[0].time_ms)+'　·　'+
+        (Date.now()-rows[0].time_ms>12000?'暂未收到新数据':'正在接收'):'等待开发板上传。请在电脑的设备配置里填写本机局域网 IP 和服务端口。';
+    $('records').replaceChildren(...rows.slice(0,30).map(r=>{
+      const tr=document.createElement('tr');
+      for(const v of [stamp(r.time_ms),r.mean,r.peak,r.clipped])tr.insertCell().textContent=v;
+      return tr;
+    }));
+    chart();
+  }catch{$('status').textContent='暂时无法连接服务，正在重试…'}
+  setTimeout(refresh,2200);
+}
+window.addEventListener('resize',chart);refresh();
+</script>
+</html>

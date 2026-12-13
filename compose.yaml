@@ -35,6 +35,7 @@ services:
     command: [python, -m, pytest, -q, -p, "no:cacheprovider"]
     volumes:
       - ./server:/app/server:ro
+      - ./desktop/recorder.py:/app/desktop/recorder.py:ro
       - ./tests:/app/tests:ro
       - ./scripts:/app/scripts:ro
       - ./firmware/include:/app/firmware/include:ro
